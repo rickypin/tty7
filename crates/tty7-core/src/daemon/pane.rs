@@ -1937,7 +1937,7 @@ pub struct Restore {
     pub title: Option<String>,
 }
 
-/// The OSC that puts a restored pane's title back.
+/// The OSC that puts a pane's title back, for a client that did not see it set.
 ///
 /// BEL-terminated rather than ST so the sequence contains no ESC of its own,
 /// and the title is stripped of control bytes — a BEL or ESC inside it would
@@ -4557,6 +4557,13 @@ fn replay_state(st: &PaneState, subscriber: &Sender<DaemonMsg>, foreground_comma
         .replay_prelude(&st.ring.head_modes, &st.ring.modes())
     {
         send(DaemonMsg::Snapshot(modes));
+    }
+    // The title as well: a program sets its own once and may run for days, and
+    // a window that hears none names the tab after the workspace. Ahead of the
+    // ring for what follows in there: a prompt mark that ends the command, or
+    // the same title again.
+    if let Some(title) = &st.osc_title {
+        send(DaemonMsg::Snapshot(retitle(title)));
     }
     st.ring.replay(&mut send);
     if st.shell.active {
@@ -9524,6 +9531,54 @@ mod tests {
         );
         assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Size(_))));
         assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Snapshot(_))));
+    }
+
+    /// `pi` names its tab once, when it starts. A window that came back to it
+    /// days later called the tab by the workspace's name, while the tree still
+    /// had the title.
+    #[test]
+    fn attach_restores_a_title_whose_bytes_the_ring_has_dropped() {
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        let mut write = |st: &mut PaneState, bytes: &[u8]| {
+            let signals = sniffer.feed(bytes);
+            record_output(st, bytes);
+            apply_signals(st, signals);
+        };
+        write(&mut st, b"\x1b]133;C\x07\x1b]2;\xcf\x80 - docs\x07");
+        write(&mut st, &vec![b'.'; RING_CAP]);
+        assert!(
+            !st.ring.flatten().contains(&0x07),
+            "PRECONDITION: the ring has neither the title nor the mark before it"
+        );
+        let titles = |st: &mut PaneState| {
+            let (tx, rx) = mpsc::channel();
+            attach_subscriber(st, tx);
+            let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+            let mut life = crate::core::osc::TitleLifetime::default();
+            let mut shown = None;
+            for msg in rx.try_iter() {
+                let DaemonMsg::Snapshot(bytes) = msg else {
+                    continue;
+                };
+                tok.feed(&bytes, |payload| match life.saw(payload) {
+                    crate::core::osc::TitleEffect::Set => shown = parse_osc_title(payload),
+                    crate::core::osc::TitleEffect::Retire => shown = None,
+                    crate::core::osc::TitleEffect::None => {}
+                });
+            }
+            shown
+        };
+        assert_eq!(titles(&mut st).as_deref(), Some("\u{3c0} - docs"));
+
+        // What the ring has of its own is newer, and the last word.
+        write(&mut st, b"\x1b]2;\xcf\x80 - api\x07");
+        assert_eq!(titles(&mut st).as_deref(), Some("\u{3c0} - api"));
+
+        // One that went with its command is not brought back.
+        write(&mut st, &vec![b'.'; RING_CAP]);
+        write(&mut st, b"\x1b]133;D;0\x07");
+        assert_eq!(titles(&mut st), None);
     }
 
     /// #1074: an agent CLI pushes its kitty keyboard flags once at startup,
