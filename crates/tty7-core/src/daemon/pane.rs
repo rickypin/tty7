@@ -1937,7 +1937,7 @@ pub struct Restore {
     pub title: Option<String>,
 }
 
-/// The OSC that puts a restored pane's title back.
+/// The OSC that puts a pane's title back, for a client that did not see it set.
 ///
 /// BEL-terminated rather than ST so the sequence contains no ESC of its own,
 /// and the title is stripped of control bytes — a BEL or ESC inside it would
@@ -2655,7 +2655,9 @@ impl DaemonPane {
             .name("tty7-daemon-pane-reader".to_string())
             .spawn(move || {
                 crate::core::threads::promote_to_user_interactive();
-                let mut sniffer = OscSniffer::new();
+                let mut sniffer = state
+                    .lock()
+                    .map_or_else(|_| OscSniffer::new(), |st| OscSniffer::taking_over(&st));
                 // On a pane without a spec the program may be one of this
                 // machine's: whether it may write the clipboard is for the
                 // window to say, which knows what machine it reached.
@@ -4759,6 +4761,18 @@ fn attach_subscriber_with_permissions(
     st.lease_watch = false;
     set_clipboard_permission(st, allow_remote_clipboard_write);
     let gate = Arc::new(OutputGate::new());
+    // A program sets its title once and may run for days, long after the ring
+    // has dropped it, and a window that hears of none names the tab after the
+    // workspace. Ahead of the ring, as it was set before what is in there: it
+    // does not go with a command that only starts there. Not for an observer,
+    // which wants the pane's own output: `tty7 pane capture` prints it.
+    if let Some(title) = &st.osc_title {
+        let title = DaemonMsg::Snapshot(retitle(title));
+        let len = gated_len(&title);
+        if subscriber.send(title).is_ok() {
+            gate.add(len);
+        }
+    }
     gate.add(replay_state(st, &subscriber, foreground_command));
     let displaced = st.subscriber.replace(Controller {
         tx: subscriber,
@@ -5680,6 +5694,36 @@ impl OscSniffer {
             title_life: crate::core::osc::TitleLifetime::default(),
             notes: crate::core::osc::Notifications::default(),
         }
+    }
+
+    /// For a pane the server before this one has read so far. That a command
+    /// runs, and whether the title is its own, is not carried over, so it is
+    /// worked out from the output that is, as a window that attaches does.
+    fn taking_over(st: &PaneState) -> Self {
+        let mut sniffer = Self::new();
+        if !st.shell.active || st.shell.at_prompt {
+            return sniffer;
+        }
+        // Not with the tokenizer that reads on: the output may have a gap here,
+        // and what comes after it does not complete what came before.
+        let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+        let mut life = crate::core::osc::TitleLifetime::default();
+        for seg in &st.ring.segments {
+            let (a, b) = seg.bytes.as_slices();
+            for bytes in [a, b] {
+                tok.feed(bytes, |payload| {
+                    life.saw(payload);
+                });
+            }
+        }
+        // What the output stops within may be the mark for the command's end,
+        // and nobody will read that: a title set at the prompt after it would be
+        // taken for the command's. Better to know of no command.
+        if !tok.is_within_one() {
+            life.joined_mid_command();
+            sniffer.title_life = life;
+        }
+        sniffer
     }
 
     fn feed(&mut self, bytes: &[u8]) -> SniffSignals {
@@ -9616,6 +9660,120 @@ mod tests {
         );
         assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Size(_))));
         assert!(matches!(rx.try_recv(), Ok(DaemonMsg::Snapshot(_))));
+    }
+
+    /// Feeds `st` what its program writes, as the reader does.
+    fn writes(st: &mut PaneState, sniffer: &mut OscSniffer, bytes: &[u8]) {
+        let signals = sniffer.feed(bytes);
+        record_output(st, bytes);
+        apply_signals(st, signals);
+    }
+
+    /// The title a window has that hears `heard`, and then `live`.
+    fn title_after(heard: mpsc::Receiver<DaemonMsg>, live: &[u8]) -> Option<String> {
+        use crate::core::osc::{TitleEffect, TitleLifetime};
+        let mut tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+        let mut life = TitleLifetime::default();
+        let mut shown = None;
+        let mut hears = |bytes: &[u8]| {
+            tok.feed(bytes, |payload| match life.saw(payload) {
+                TitleEffect::Set => shown = parse_osc_title(payload),
+                TitleEffect::Retire => shown = None,
+                TitleEffect::None => {}
+            })
+        };
+        for msg in heard.try_iter() {
+            if let DaemonMsg::Snapshot(bytes) = msg {
+                hears(&bytes);
+            }
+        }
+        hears(live);
+        shown
+    }
+
+    /// `pi` names its tab once, when it starts. A window that came back to it
+    /// days later called the tab by the workspace's name, while the tree still
+    /// had the title.
+    #[test]
+    fn attach_restores_a_title_whose_bytes_the_ring_has_dropped() {
+        let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+        let titled = |st: &mut PaneState, live: &[u8]| {
+            let (tx, rx) = mpsc::channel();
+            attach_subscriber(st, tx);
+            title_after(rx, live)
+        };
+        let flood = vec![b'.'; RING_CAP];
+
+        writes(
+            &mut st,
+            &mut sniffer,
+            b"\x1b]133;C\x07\x1b]2;\xcf\x80 - docs\x07",
+        );
+        writes(&mut st, &mut sniffer, &flood);
+        assert!(
+            !st.ring.flatten().contains(&0x07),
+            "PRECONDITION: the ring has neither the title nor the mark before it"
+        );
+        assert_eq!(titled(&mut st, b"").as_deref(), Some("\u{3c0} - docs"));
+
+        // `tty7 pane capture` observes, for what the pane has put out itself.
+        let (tx, rx) = mpsc::channel();
+        observe_subscriber(&mut st, tx, Arc::new(OutputGate::new()), true);
+        assert_eq!(title_after(rx, b""), None);
+
+        // It went with its command, and is not brought back.
+        writes(&mut st, &mut sniffer, b"\x1b]133;D;0\x07");
+        assert_eq!(titled(&mut st, b""), None);
+
+        // One set at the prompt outlives the command that started after it.
+        writes(&mut st, &mut sniffer, b"\x1b]2;prod\x07");
+        writes(&mut st, &mut sniffer, &flood);
+        writes(&mut st, &mut sniffer, b"\x1b]133;C\x07");
+        let ends = b"\x1b]133;D;0\x07";
+        assert_eq!(titled(&mut st, ends).as_deref(), Some("prod"));
+    }
+
+    /// The next server has the title and what is left of the output.
+    #[test]
+    fn a_title_goes_with_its_command_when_another_server_sees_that_end() {
+        for (before, after, kept) in [
+            ("\x1b]133;C\x07\x1b]2;pi\x07", "\x1b]133;D;0\x07", None),
+            ("\x1b]133;C\x07", "\x1b]2;pi\x07\x1b]133;D;0\x07", None),
+            (
+                "\x1b]2;prod\x07\x1b]133;C\x07",
+                "\x1b]133;D;0\x07",
+                Some("prod"),
+            ),
+        ] {
+            let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+            writes(&mut st, &mut sniffer, before.as_bytes());
+            let mut next = OscSniffer::taking_over(&st);
+            writes(&mut st, &mut next, after.as_bytes());
+            assert_eq!(st.osc_title.as_deref(), kept, "{before:?}, {after:?}");
+        }
+
+        // The handoff has cut the mark for the end in two, and so it is lost. The
+        // title set after it is not taken for the command's all the same.
+        let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+        writes(
+            &mut st,
+            &mut sniffer,
+            b"\x1b]133;C\x07\x1b]2;pi\x07\x1b]133;D",
+        );
+        let mut next = OscSniffer::taking_over(&st);
+        let prompt = b";0\x07\x1b]2;prod\x07\x1b]133;A\x07\x1b]133;B\x07";
+        writes(&mut st, &mut next, prompt);
+        writes(&mut st, &mut next, b"\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(st.osc_title.as_deref(), Some("prod"));
+
+        // With nothing left to tell by, the title is taken for the command's: a
+        // shell that names the pane does so again at the prompt.
+        let (mut st, mut sniffer) = (test_state(true), OscSniffer::new());
+        writes(&mut st, &mut sniffer, b"\x1b]133;C\x07\x1b]2;pi\x07");
+        writes(&mut st, &mut sniffer, &vec![b'.'; RING_CAP]);
+        let mut next = OscSniffer::taking_over(&st);
+        writes(&mut st, &mut next, b"\x1b]133;D;0\x07");
+        assert_eq!(st.osc_title, None);
     }
 
     /// #1074: an agent CLI pushes its kitty keyboard flags once at startup,
