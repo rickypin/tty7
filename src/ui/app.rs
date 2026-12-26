@@ -5201,7 +5201,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let parts = match parts {
+        let mut parts = match parts {
             Ok(parts) => parts,
             Err(e) if pending.read(cx).spawn.attach_only && crate::terminal::attach_refused(&e) => {
                 log::info!("nothing takes the place of a pane its machine does not run: {e:#}");
@@ -5224,24 +5224,26 @@ impl Tty7App {
         }
         let was_focused = pending.read(cx).focus_handle.contains_focused(window, cx);
         let restored = parts.restored && !pending.read(cx).unused;
+        let lost_dir = parts.lost_dir.take();
         let view = build_terminal_view(parts, font_size, window, cx);
-        if !restored {
-            let spawn = &pending.read(cx).spawn;
-            let resume = agent_resume_command(
-                &spawn.agent,
-                spawn.agent_session_id.as_deref(),
-                spawn.agent_launch_argv.as_deref(),
-                view.read(cx),
-                cx,
-            );
-            match (resume, spawn.run_on_land.clone()) {
-                (Some(cmd), _) => {
-                    let ran_in = spawn.working_directory.clone();
-                    resume_agent_where_it_ran(&view, cmd, ran_in, window, cx);
-                }
-                (None, Some(cmd)) => view.read(cx).run_command_line(&cmd),
-                (None, None) => {}
-            }
+        let resume = (!restored)
+            .then(|| {
+                let spawn = &pending.read(cx).spawn;
+                agent_resume_command(
+                    &spawn.agent,
+                    spawn.agent_session_id.as_deref(),
+                    spawn.agent_launch_argv.as_deref(),
+                    view.read(cx),
+                    cx,
+                )
+                .map(|cmd| (cmd, lost_dir))
+                .or_else(|| Some((spawn.run_on_land.clone()?, None)))
+            })
+            .flatten();
+        match resume {
+            Some((_, Some(dir))) => say_not_resumed(dir, window, cx),
+            Some((cmd, None)) => view.read(cx).run_command_line(&cmd),
+            None => {}
         }
         let slot = PaneSlot::Ready(view.clone());
         replace_leaf_in(&mut self.tabs, slot_id, slot.clone());
@@ -11778,45 +11780,32 @@ fn agent_resume_command(
     )
 }
 
-/// Types `cmd`, which resumes an agent, into `view`, the shell started in place
-/// of the pane the agent was in. Not if `ran_in`, the agent's directory, is gone:
-/// the shell is in another one then, the home directory as a rule, and what the
-/// agent was working on is not there. If that cannot be found out, it is typed.
-fn resume_agent_where_it_ran(
-    view: &Entity<TerminalView>,
-    cmd: String,
-    ran_in: Option<std::path::PathBuf>,
-    window: &Window,
-    cx: &mut Context<Tty7App>,
-) {
-    let known = ran_in.zip(view.read(cx).host(cx));
-    // On Windows that is a path inside WSL or of Git Bash, which only they know.
-    let known = known.filter(|(dir, host)| {
-        !(host.separator() == '\\' && dir.to_string_lossy().starts_with('/'))
+/// `dir`, which the agent of a pane was in, if it is known to be gone from the
+/// pane's machine, going by what `exists` finds there. The shell in place of the
+/// pane has started in another directory then, the home directory as a rule. What
+/// the agent was working on is not there, and it would ask whether to trust it.
+fn known_to_be_gone(
+    dir: Option<std::path::PathBuf>,
+    separator: char,
+    exists: impl FnOnce(&std::path::Path) -> std::io::Result<bool>,
+) -> Option<std::path::PathBuf> {
+    dir.filter(|dir| {
+        // On Windows such a path is inside WSL or one of Git Bash, which only
+        // they know.
+        let of_its_shell = separator == '\\' && dir.to_string_lossy().starts_with('/');
+        !of_its_shell && matches!(exists(dir), Ok(false))
+    })
+}
+
+/// Says why the shell in place of a pane is only that. Later, because a window
+/// being restored cannot show anything yet.
+fn say_not_resumed(dir: std::path::PathBuf, window: &mut Window, cx: &mut App) {
+    let dir = dir.display().to_string();
+    log::info!("not resuming an agent whose directory is gone: {dir}");
+    window.defer(cx, move |window, cx| {
+        let said = t_fmt(L10nKey::AppSessionDirectoryGone, &[("path", &dir)]);
+        window.push_notification(said, cx);
     });
-    let Some((dir, host)) = known else {
-        view.read(cx).run_command_line(&cmd);
-        return;
-    };
-    let view = view.clone();
-    crate::ui::host_ops::HostOps::run_in(
-        host,
-        window,
-        cx,
-        move |host| (matches!(host.exists(&dir), Ok(false)), dir),
-        move |_, (gone, dir), window, cx| {
-            if !gone {
-                view.read(cx).run_command_line(&cmd);
-                return;
-            }
-            let dir = dir.display().to_string();
-            log::info!("not resuming an agent whose directory is gone: {dir}");
-            window.push_notification(
-                t_fmt(L10nKey::AppSessionDirectoryGone, &[("path", &dir)]),
-                cx,
-            );
-        },
-    );
 }
 
 /// The shell `view` is running, for deciding what a line typed into it may
@@ -12267,7 +12256,13 @@ fn session_to_pane(
                         terminal.read(cx),
                         cx,
                     ) {
-                        resume_agent_where_it_ran(terminal, cmd, cwd.clone(), window, cx);
+                        // Its daemon has just looked for it as well, to start
+                        // the shell there.
+                        let sep = std::path::MAIN_SEPARATOR;
+                        match known_to_be_gone(cwd.clone(), sep, |dir| dir.try_exists()) {
+                            Some(dir) => say_not_resumed(dir, window, cx),
+                            None => terminal.read(cx).run_command_line(&cmd),
+                        }
                     }
                 }
                 PaneSlot::Ready(_) => {}
@@ -12547,6 +12542,16 @@ fn start_pane_spawn(
     let slot_id = pending.entity_id();
     let end_on_arrival = pending.read(cx).end_on_arrival.clone();
     let font_size = spawn.font_size;
+    // Whose agent may be resumed, see `land_pane`. Whether its directory is there
+    // is asked before the pane is: what is typed into a shell the user has got
+    // already ends up in what they type, or nowhere if the link breaks.
+    let unused = pending.read(cx).unused;
+    let host = (unused || spawn.restore_pane.is_some())
+        .then(|| {
+            let on = spawn.workspace.as_ref()?;
+            crate::ui::host_registry::HostRegistry::lookup(cx, on.target.host_id())
+        })
+        .flatten();
     let for_attempt = engagement.clone();
     cx.spawn_in(window, async move |this, cx| {
         let parts = cx
@@ -12565,14 +12570,20 @@ fn start_pane_spawn(
                     parts.taken_for_ssh = true;
                     return Ok(parts);
                 }
-                TerminalView::spawn_shell_terminal_in(
+                let mut parts = TerminalView::spawn_shell_terminal_in(
                     spawn.workspace.clone(),
                     spawn.working_directory.clone(),
                     spawn.restore_pane,
                     spawn.shell.clone(),
                     spawn.owner,
                     &wanted,
-                )
+                )?;
+                if let Some(host) = host.filter(|_| unused || !parts.restored) {
+                    let dir = spawn.working_directory;
+                    parts.lost_dir =
+                        known_to_be_gone(dir, host.separator(), |dir| host.exists(dir));
+                }
+                Ok(parts)
             })
             .await;
         let mut parts = Some(parts);

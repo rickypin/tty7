@@ -3,7 +3,7 @@
 //! closed while it is.
 
 use super::*;
-use crate::core::actions::ReopenClosedTab;
+use crate::core::actions::{ActivateTab1, ReopenClosedTab};
 use crate::core::session::{RemoteRef, SessionPane, SessionTab, WindowView, WindowViews};
 use crate::terminal::PaneRoute;
 use crate::ui::app::{Asleep, Tab, attach_on_machine, new_terminal};
@@ -897,7 +897,36 @@ fn reopen_with_an_agent(win: &mut Win, ran_in: Option<PathBuf>) {
             })
         })
     });
-    win.vcx.dispatch_action(ReopenClosedTab);
+    // Only that: what comes of it takes its time.
+    win.vcx
+        .update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+}
+
+/// Everything typed so far into `shell`, which the front tab of `win` has.
+fn typed_by_now(
+    machine: &FakeMachine,
+    win: &mut Win,
+    shell: u64,
+    cx: &mut TestAppContext,
+) -> String {
+    let app = win.app.clone();
+    win.vcx.update(|_, cx| {
+        let app = app.read(cx);
+        let leaves = app.tabs[app.active].pane.leaves();
+        let [PaneSlot::Ready(view)] = &leaves[..] else {
+            panic!("the shell is not there")
+        };
+        assert_eq!(view.read(cx).pane_id, shell);
+        // What went before it is there when this is.
+        view.read(cx).run_command_line("true");
+    });
+    let mut typed = String::new();
+    machine.wait_for(cx, "typed", |_| {
+        typed = machine.typed_into(shell);
+        typed.ends_with("true\r")
+    });
+    typed.truncate(typed.len() - "true\r".len());
+    typed
 }
 
 /// The shell in place of a pane that is over starts in the home directory when
@@ -918,13 +947,14 @@ fn an_agent_is_not_resumed_when_its_directory_is_gone(cx: &mut TestAppContext) {
             (None, true),
         ] {
             reopen_with_an_agent(win, ran_in.clone());
-            let mut told = 0;
-            rig.machine.wait_for(cx, "typed, or said why not", |_| {
-                told = win.vcx.update(|window, cx| window.notifications(cx).len());
-                told > 0 || !rig.machine.typed_into(shell).is_empty()
+            rig.machine.wait_for(cx, "the shell is there", |cx| {
+                let app = win
+                    .app
+                    .read_with(cx, |app, _| app.tabs[app.active].pane.leaves());
+                rig.machine.attached().contains(&shell) && matches!(app[..], [PaneSlot::Ready(_)])
             });
-            cx.run_until_parked();
-            let typed = rig.machine.typed_into(shell);
+            let typed = typed_by_now(&rig.machine, win, shell, cx);
+            let told = win.vcx.update(|window, cx| window.notifications(cx).len());
             let as_wanted = match resumed {
                 true => typed.starts_with("claude --resume sid") && told == 0,
                 false => typed.is_empty() && told == 1,
@@ -939,5 +969,34 @@ fn an_agent_is_not_resumed_when_its_directory_is_gone(cx: &mut TestAppContext) {
     reopen_with_an_agent(&mut rig.win, Some(gone));
     rig.machine.wait_for(cx, "typed all the same", |_| {
         rig.machine.typed_into(shell) == "claude --resume sid\r"
+    });
+}
+
+/// The user gets the shell once it is known, and the agent is resumed in it even
+/// if they disconnect before that.
+#[gpui::test]
+fn an_agent_is_resumed_after_a_disconnect_while_its_directory_is_looked_for(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = rig_with_a_late_pane(cx);
+    rig.machine.refuse_attaches_to(LATE);
+    let dir = tempfile::tempdir().unwrap();
+    let before = rig.machine.asked().len();
+    rig.end_before_answering("stat", cx);
+    reopen_with_an_agent(&mut rig.win, Some(dir.path().into()));
+    rig.step_until(cx, |_| times(&rig, "stat", before) == 1);
+    assert_eq!(slots(&rig, cx).len(), 1, "the user has no shell yet");
+    // They are at another tab: a window with a slot in front keeps the link up.
+    rig.win
+        .vcx
+        .update(|window, cx| window.dispatch_action(Box::new(ActivateTab1), cx));
+    rig.disconnect(cx);
+    assert_left_alone(&rig, cx);
+    assert_eq!(rig.machine.typed_into(STARTED), "");
+
+    rig.dial(cx);
+    assert_shows(&rig, &[1, 2, STARTED], cx);
+    rig.machine.wait_for(cx, "it is typed", |_| {
+        rig.machine.typed_into(STARTED) == "claude --resume sid\r"
     });
 }

@@ -101,6 +101,11 @@ src/ui/settings/mobile.rs|dir.is_dir()
 # panes that this machine's daemon starts open, so it is checked on this disk.
 src/ui/app.rs|std::path::Path::new(path).is_dir()
 
+# The directory of a local pane whose agent is to be resumed, right after this
+# machine's daemon has looked for it to start the shell there. A remote pane's
+# is asked for through its `Host`, before the pane is in the window.
+src/ui/app.rs|dir.try_exists()
+
 # This machine's own name, which is what the caller asks for.
 src/ui/remote_connect.rs|Command::new("hostname")
 

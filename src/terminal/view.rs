@@ -249,6 +249,9 @@ pub struct ShellParts {
     pub(crate) owner: Option<crate::core::session::WorkspaceId>,
     /// See [`TerminalView::is_ssh_of_its_machine`].
     pub(crate) taken_for_ssh: bool,
+    /// The directory of the pane this shell stands in for, if that is known to
+    /// be gone. The shell is in another one then, the home directory as a rule.
+    pub(crate) lost_dir: Option<std::path::PathBuf>,
 }
 
 /// What the reader was last shown of each pane's finished agent turn, kept for
@@ -1854,6 +1857,7 @@ impl TerminalView {
             restored: true,
             owner,
             taken_for_ssh: false,
+            lost_dir: None,
         })
     }
 
@@ -1938,6 +1942,7 @@ impl TerminalView {
             restored,
             owner,
             taken_for_ssh: false,
+            lost_dir: None,
         })
     }
 
