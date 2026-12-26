@@ -115,7 +115,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
 
         L10nKey::SearchTabs => "搜索标签页…",
         L10nKey::SearchFiles => "搜索文件…",
-        L10nKey::PanelSearchPlaceholder => "在文件中搜索…",
+        L10nKey::PanelSearchPlaceholder => "搜索…",
         L10nKey::PanelSearchWholeWord => "全字匹配",
         L10nKey::PanelSearchIdle => "搜索以下目录中所有文件的内容：",
         L10nKey::PanelSearchNoFolder => "没有可搜索的文件夹。",
@@ -143,7 +143,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchTabTerminals => "终端",
         L10nKey::SearchTabHosts => "主机",
         L10nKey::SearchTabSymbols => "符号",
-        L10nKey::SearchPlaceholderAll => "搜索文件、操作、终端和主机…",
+        L10nKey::SearchPlaceholderAll => "搜索终端、会话、主机和命令…",
         L10nKey::SearchPlaceholderActions => "搜索命令…",
         L10nKey::SearchPlaceholderTerminals => "搜索已打开的标签页、Shell 和 Agent…",
         L10nKey::SearchPlaceholderHosts => "搜索主机，或输入 user@host 连接…",
@@ -2499,7 +2499,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopyJoinWrapped => "复制时合并折行",
         L10nKey::SettingsCopyJoinWrappedDesc => {
-            "在 Claude Code 窗格中，将 Claude 在窗格边缘折行的内容重新合并，段落粘贴为一行。⌘⌥C 或“原样复制”按显示内容复制"
+            if cfg!(target_os = "macos") {
+                "在 Claude Code 窗格中，将 Claude 在窗格边缘折行的内容重新合并，段落粘贴为一行。⌘⌥C 或“原样复制”按显示内容复制。"
+            } else {
+                "在 Claude Code 窗格中，将 Claude 在窗格边缘折行的内容重新合并，段落粘贴为一行。Win+Alt+C 或“原样复制”按显示内容复制。"
+            }
         }
     })
 }

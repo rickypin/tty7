@@ -176,7 +176,9 @@ l10n_keys! {
 
     SearchTabs,
     SearchFiles,
-    // The right panel's Search tab (find in files).
+    // The right panel's Files tab. In a panel at its narrowest the buttons
+    // beside the box leave the placeholder 45px, and an input cuts one that is
+    // longer: "Search…" is.
     PanelSearchPlaceholder,
     PanelSearchWholeWord,
     PanelSearchIdle,
@@ -2387,10 +2389,13 @@ mod tests {
             let blur = t(L10nKey::SettingsBlurDesc);
             assert!(!blur.contains("macOS"), "{code} blur desc: {blur:?}");
 
-            if cfg!(target_os = "macos") {
-                assert!(copy.contains('⌘'), "{code} copy-on-select: {copy:?}");
-            } else {
-                assert!(!copy.contains('⌘'), "{code} copy-on-select: {copy:?}");
+            let join = t(L10nKey::SettingsCopyJoinWrappedDesc);
+            for desc in [copy, join] {
+                assert_eq!(
+                    desc.contains('⌘'),
+                    cfg!(target_os = "macos"),
+                    "{code}: {desc:?}"
+                );
             }
         }
         set_locale(default_language_code());

@@ -584,7 +584,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         // and Ctrl+O are bytes the shell is owed, Ctrl+Shift+P is Search
         // Everywhere and Ctrl+Shift+O the workspace switcher — so it ships
         // unbound there, like `NewWindow`, rather than on a chord nobody would
-        // guess. The Files tab is a Tab press away inside the search either way.
+        // guess. Go to File is among the search's commands either way.
         ("QuickOpenFile", per_platform("secondary-o", "")),
         (
             "ReopenClosedTab",

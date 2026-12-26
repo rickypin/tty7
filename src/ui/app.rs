@@ -1856,7 +1856,8 @@ impl Tty7App {
                 }
             });
         let file_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(crate::ui::i18n::L10nKey::SearchFiles))
+            InputState::new(window, cx)
+                .placeholder(t(crate::ui::i18n::L10nKey::PanelSearchPlaceholder))
         });
         let file_search_sub =
             own_window::subscribe(&file_search, cx, |_this, _i, ev: &InputEvent, _w, cx| {
@@ -8936,7 +8937,7 @@ impl Tty7App {
             state.set_placeholder(t(L10nKey::SearchTabs), window, cx)
         });
         self.file_search.update(cx, |state, cx| {
-            state.set_placeholder(t(L10nKey::SearchFiles), window, cx)
+            state.set_placeholder(t(L10nKey::PanelSearchPlaceholder), window, cx)
         });
         // The remote Files panel is built once with the app, so its placeholder
         // is the one input that would otherwise keep the old language.
