@@ -4632,18 +4632,18 @@ pub struct SessionOf {
 }
 
 impl SessionOf {
-    /// `event` was reported while the pane had `known` as the id. `says` is the
-    /// process that the report names, and `front` the agent in front when it came.
+    /// `event` was reported while the pane had `known` as the id. `reporter` is the
+    /// process that the report names, if that is the agent in front, and `front`
+    /// what was in front as far as is known.
     ///
     /// A report can be a late one, of an agent that has ended, and what is in front
-    /// by now is another. So it says whose the session is if it names the process in
-    /// front. One that does not leaves that as it is, unless a session begins with
-    /// it or is the first that the pane hears of.
+    /// by now is another. So one without a `reporter` leaves whose the session is as
+    /// it is, unless a session begins with it or is the first that the pane hears of.
     fn reported(
         &mut self,
         event: &crate::core::cli_agent::AgentEvent,
         known: Option<&str>,
-        says: Option<u32>,
+        reporter: Option<u32>,
         front: Option<u32>,
     ) {
         use crate::core::cli_agent::AgentEventKind;
@@ -4653,17 +4653,17 @@ impl SessionOf {
                 event.kind,
                 AgentEventKind::SessionStart | AgentEventKind::PromptSubmit
             );
-            let pid = says
-                .filter(|_| says == front)
+            let pid = reporter
                 .or(self.pid.filter(|_| same))
                 .or(front.filter(|_| begins || known.is_none()));
             self.over &= same && pid == self.pid && !begins;
             self.pid = pid;
         }
+        // Whoever says so: at worst nothing is sent until the next turn begins.
         self.over |= matches!(
             event.kind,
             AgentEventKind::SessionEnd | AgentEventKind::SessionShutdown
-        ) && (says.is_none() || says == self.pid);
+        );
     }
 }
 
@@ -5279,7 +5279,7 @@ fn apply_agent_signals(
         st.session_of.reported(
             event,
             known.as_deref(),
-            hook.and_then(|hook| hook.agent_pid),
+            front.filter(|_| hook.is_some()),
             front.or(st.agent_pid),
         );
         if event.kind == AgentEventKind::ToolComplete
@@ -6906,6 +6906,14 @@ mod tests {
         withheld(&pane, b"text\n", "one", "not in that session");
         pane.write_input_to_session(b"text\n", "two")
             .expect("it has said so");
+
+        // It takes up the session of the first one. What that one still says does not
+        // take it back, also as long as the pane has not seen the change.
+        claude_reports(&pane, second, "session-start", Some("one"));
+        pane.state.lock().unwrap().agent_pid = Some(first);
+        claude_reports(&pane, first, "stop", Some("one"));
+        pane.write_input_to_session(b"text\n", "one")
+            .expect("it is the session of the second one now");
         pane.kill();
     }
 
@@ -6925,7 +6933,8 @@ mod tests {
         .unwrap();
         let script = format!(
             "set -m; (exec -a claude bash -c 'cat {0}/report; \
-             until [ -e {0}/end ]; do sleep 0.05; done'); (exec -a claude cat)",
+             until [ -e {0}/end ]; do sleep 0.05; done'); (exec -a claude bash -c \
+             'until [ -e {0}/late ]; do sleep 0.05; done; cat {0}/report; cat; :')",
             dir.path().display()
         );
         let pane = pane_of_claude(91_123, &script);
@@ -6942,6 +6951,17 @@ mod tests {
             .expect("the agent in front");
         std::fs::write(&end, "").unwrap();
         claude_in_front(&pane, Some(first));
+        withheld(&pane, b"text\n", "one", "has ended");
+        // As if the one before had said it, and it was read only now.
+        let seen = pane.state.lock().unwrap().agent_clock.generation;
+        std::fs::write(dir.path().join("late"), "").unwrap();
+        while pane.state.lock().unwrap().agent_clock.generation == seen {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the late report never came"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         withheld(&pane, b"text\n", "one", "has ended");
         pane.kill();
     }
@@ -6988,16 +7008,14 @@ mod tests {
         let ended = of(Some(11), true);
         let (one, two) = (Some("one"), Some("two"));
         // Whose the session "one" is, the report, the session it names, the process
-        // it names, what is in front, and whose the session is then.
-        for (before, kind, id, says, front, after) in [
-            // It names the process in front.
+        // it is known to be from, what is in front, and whose the session is then.
+        for (before, kind, id, reporter, front, after) in [
             (first, Stop, one, Some(12), Some(12), second),
             (first, Stop, two, Some(12), Some(12), second),
             (ended, Stop, one, Some(12), Some(12), second),
-            // It names one that is not, or none.
-            (first, Stop, one, Some(11), Some(12), first),
-            (first, SessionStart, one, Some(11), Some(12), first),
+            // From nobody that is known.
             (first, Stop, one, None, Some(12), first),
+            (first, SessionStart, one, None, Some(12), first),
             (first, Stop, None, None, Some(12), first),
             (first, Stop, two, None, Some(12), unknown),
             (first, SessionStart, two, None, Some(12), second),
@@ -7007,10 +7025,8 @@ mod tests {
             (unknown, PromptSubmit, one, None, Some(12), second),
             // The end, and what comes after it.
             (first, SessionEnd, one, Some(11), Some(11), ended),
-            (first, SessionEnd, one, Some(11), Some(12), ended),
-            (first, SessionEnd, one, None, Some(11), ended),
+            (first, SessionEnd, one, None, Some(12), ended),
             (first, SessionEnd, None, None, Some(11), ended),
-            (second, SessionEnd, one, Some(11), Some(12), second),
             (ended, Stop, one, Some(11), Some(11), ended),
             (ended, Stop, one, None, Some(12), ended),
             (ended, Stop, None, None, Some(11), ended),
@@ -7030,8 +7046,11 @@ mod tests {
                 interrupted: false,
             };
             let mut kept = before;
-            kept.reported(&event, one, says, front);
-            assert_eq!(kept, after, "{before:?}: {event:?}, {says:?}, {front:?}");
+            kept.reported(&event, one, reporter, front);
+            assert_eq!(
+                kept, after,
+                "{before:?}: {event:?}, {reporter:?}, {front:?}"
+            );
         }
         // The first session that the pane hears of.
         let mut kept = SessionOf::default();
