@@ -5807,6 +5807,56 @@ mod host_agent_forwarding_tests {
         })
     }
 
+    /// Each row starts below all of the text of the one before it, where the
+    /// fields are as wide as they get and where the window holds them narrower.
+    #[gpui::test]
+    fn what_the_switches_let_in_is_clear_of_the_rows_below(cx: &mut TestAppContext) {
+        let host = build_host(false);
+        let (app, mut vcx) = hosts_page(&[host.clone()], cx);
+        open_form(&host, &app, &mut vcx);
+        for (window_w, at_full_width) in [(1100., true), (700., false)] {
+            vcx.simulate_resize(gpui::size(px(window_w), px(1600.)));
+            for language in crate::ui::i18n::SUPPORTED_LANGUAGES {
+                let code = language.code;
+                crate::ui::i18n::set_locale(code);
+                app.update_in(&mut vcx, |_, _, cx| cx.notify());
+                vcx.run_until_parked();
+                for (key, text, below) in [
+                    (
+                        L10nKey::SettingsAgentForwardingDesc,
+                        "ssh-form-agent-forward-desc",
+                        "ssh-form-clipboard-write",
+                    ),
+                    (
+                        L10nKey::SettingsRemoteClipboardWriteDesc,
+                        "ssh-form-clipboard-write-desc",
+                        "ssh-form-algorithms",
+                    ),
+                ] {
+                    let desc = vcx.debug_bounds(text).unwrap();
+                    let next = vcx.debug_bounds(below).unwrap();
+                    let (width, full) = (desc.size.width, px(FORM_FIELD_W));
+                    let as_meant = if at_full_width {
+                        width == full
+                    } else {
+                        width < full
+                    };
+                    assert!(as_meant, "{code} at {window_w}: {text} is {width:?} wide");
+                    let (rows, height) = wrapped(t(key), desc.size.width, &mut vcx);
+                    assert!(rows > 1, "{code}: {text}");
+                    assert_eq!(desc.size.height, height, "{code}: {text}");
+                    assert!(
+                        next.top() >= desc.bottom(),
+                        "{code} at {window_w}: {below} starts at {:?}, {text} ends at {:?}",
+                        next.top(),
+                        desc.bottom()
+                    );
+                }
+            }
+        }
+        crate::ui::i18n::set_locale("en");
+    }
+
     /// In every language all of it is below the switch, in the rows it takes
     /// where the fields end.
     #[gpui::test]

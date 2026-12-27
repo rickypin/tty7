@@ -774,38 +774,20 @@ impl Tty7App {
                     .text_color(tk.muted)
                     .child("ForwardAgent"),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(FORM_FIELD_W))
-                    .gap(px(4.))
-                    .child(
-                        h_flex().child(
-                            div()
-                                .debug_selector(|| "ssh-form-agent-forward".into())
-                                .child(
-                                    kit::switch("ssh-form-agent-forward")
-                                        .checked(form.agent_forward)
-                                        .label(t(L10nKey::SettingsAgentForwarding))
-                                        .on_click(cx.listener(|this, on: &bool, _window, cx| {
-                                            if let Some(form) = this.ssh_form_mut() {
-                                                form.agent_forward = *on;
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "ssh-form-agent-forward-desc".into())
-                            .w_full()
-                            .text_size(fs(11.5))
-                            .text_color(tk.muted)
-                            .child(t(L10nKey::SettingsAgentForwardingDesc)),
-                    ),
-            );
+            .child(switch_column(
+                "ssh-form-agent-forward",
+                kit::switch("ssh-form-agent-forward")
+                    .checked(form.agent_forward)
+                    .label(t(L10nKey::SettingsAgentForwarding))
+                    .on_click(cx.listener(|this, on: &bool, _window, cx| {
+                        if let Some(form) = this.ssh_form_mut() {
+                            form.agent_forward = *on;
+                        }
+                        cx.notify();
+                    })),
+                t(L10nKey::SettingsAgentForwardingDesc),
+                &tk,
+            ));
         let fields = v_flex()
             .gap(px(6.))
             .child(field("Alias", &form.name, false))
@@ -826,24 +808,27 @@ impl Tty7App {
             // The labels are the ssh_config keywords like the rows above;
             // each box's placeholder says what blank means.
             .child(
-                h_flex().pl(px(SSH_LABEL_W)).child(
-                    kit::button(
-                        "ssh-form-algorithms",
-                        t(L10nKey::SettingsGroupAlgorithms),
-                        BtnKind::Link,
-                    )
-                    .icon(if form.show_algorithms {
-                        "icons/settings/chevron-down.svg"
-                    } else {
-                        "icons/settings/chevron-right.svg"
-                    })
-                    .on_click(cx.listener(|this, _, _w, cx| {
-                        if let Some(form) = this.ssh_form_mut() {
-                            form.show_algorithms = !form.show_algorithms;
-                        }
-                        cx.notify();
-                    })),
-                ),
+                h_flex()
+                    .debug_selector(|| "ssh-form-algorithms".into())
+                    .pl(px(SSH_LABEL_W))
+                    .child(
+                        kit::button(
+                            "ssh-form-algorithms",
+                            t(L10nKey::SettingsGroupAlgorithms),
+                            BtnKind::Link,
+                        )
+                        .icon(if form.show_algorithms {
+                            "icons/settings/chevron-down.svg"
+                        } else {
+                            "icons/settings/chevron-right.svg"
+                        })
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            if let Some(form) = this.ssh_form_mut() {
+                                form.show_algorithms = !form.show_algorithms;
+                            }
+                            cx.notify();
+                        })),
+                    ),
             )
             .when(form.show_algorithms, |v| {
                 v.child(field("Compression", &form.compression, false))
@@ -938,23 +923,10 @@ impl Tty7App {
                 }
                 cx.notify();
             }));
-        // The column has the width, not the text in it: a text that is held to a
-        // width of its own is measured without it, and loses its last rows.
-        let column = v_flex()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(FORM_FIELD_W))
-            .gap(px(4.))
-            .child(h_flex().child(div().debug_selector(|| ID.into()).child(switch)))
-            .child(
-                div()
-                    .debug_selector(|| format!("{ID}-desc"))
-                    .w_full()
-                    .text_size(fs(11.5))
-                    .text_color(Tk::of(cx).muted)
-                    .child(t(L10nKey::SettingsRemoteClipboardWriteDesc)),
-            );
-        h_flex().pl(px(SSH_LABEL_W)).child(column)
+        let desc = t(L10nKey::SettingsRemoteClipboardWriteDesc);
+        h_flex()
+            .pl(px(SSH_LABEL_W))
+            .child(switch_column(ID, switch, desc, &Tk::of(cx)))
     }
 
     fn save_host_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1003,6 +975,30 @@ fn ssh_command(p: &SshProfile) -> String {
     }
     cmd.push_str(&p.host);
     cmd
+}
+
+/// A switch of the host form over the text that says what it lets the host do.
+///
+/// The column is given its width, from which a narrow window can take. A
+/// `max_w` would do for the width but not for the height: the column is first
+/// measured with no limit, where the text is one row, and the layout keeps that
+/// size cut to the maximum. A column that then gets exactly the maximum is
+/// taken to be the one already measured, one row high, and the rows of the form
+/// below it are drawn over the text.
+fn switch_column(id: &'static str, switch: kit::Switch, desc: &'static str, tk: &Tk) -> Div {
+    v_flex()
+        .w(px(FORM_FIELD_W))
+        .min_w_0()
+        .gap(px(4.))
+        .child(h_flex().child(div().debug_selector(|| id.into()).child(switch)))
+        .child(
+            div()
+                .debug_selector(|| format!("{id}-desc"))
+                .w_full()
+                .text_size(fs(11.5))
+                .text_color(tk.muted)
+                .child(desc),
+        )
 }
 
 fn visible_is_empty(profiles: &[SshProfile], query: &str) -> bool {
