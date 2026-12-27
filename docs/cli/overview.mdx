@@ -162,6 +162,13 @@ connection — connect from the GUI first.
 With `-m`, name the pane or workspace: `$TTY7_PANE` and `$TTY7_WS` are of the
 machine you are on, so nothing defaults to them.
 
+## From another program
+
+A program that finds an agent's pane by `tty7 agents --json` and writes to it by
+`tty7 send` can rely on a part of what the two commands do, and that part is
+written down.
+[Calling tty7 from a program →](/cli/programs)
+
 <Card title="Full command reference" icon="book" href="/cli/reference">
   Every verb, flag, and JSON shape.
 </Card>

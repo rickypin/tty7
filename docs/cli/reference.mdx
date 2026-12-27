@@ -197,11 +197,30 @@ On an SSH pane that buffer is the host's, and an OpenSSH host holds up to 2 MiB
 of input for a program that is not reading. That, and what is on its way to the
 host, counts as taken.
 
+The text can also come from somewhere else than the command line, where every
+user of the machine can read it in `ps`: `--stdin` takes what stdin holds, and
+`--from-file PATH` what the file holds, byte for byte. Then the one argument is
+the pane.
+
+`--paste` sends the text the way the window sends a paste. If the program in the
+pane has switched on bracketed paste, the text goes framed, and arrives as one
+block whatever lines it has. If it has not, each line break goes as Enter, and a
+note on stderr says so.
+
 A `--paste` that goes in as one leaves out the text's ASCII control characters
 other than tabs and line breaks, and a CRLF goes as a single line feed. Every
 other byte goes as it is, and so does the whole text without `--paste`.
 
-JSON: `{"pane","sent","enter","keys"}`.
+JSON: `{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mode","enter","keys"}`.
+`sent` is the text of an argument, `null` for one from stdin or a file, and `""`
+when there was none; `source` says which: `argument`, `stdin`, `file` or `none`.
+`bytes` is the length of the text as given. `paste` is whether you asked for one,
+`bracketed` whether the text went framed, and `bracketed_paste_mode` what the
+pane reported: `null` without `--paste`, or from a server too old to say. `keys`
+are those pressed after the text, `"enter"` for `--enter` included.
+
+What a program that calls `send` can rely on is in
+[Calling tty7 from a program](/cli/programs).
 
 ### `tty7 capture [%PANE] [--plain] [--scrollback] [--tail N]`
 
@@ -277,6 +296,11 @@ can be listed with a status that never moves. When virtual sessions exist and
 the server supports them, JSON also carries `"agent_sessions"` (summaries
 sorted by workspace, time, id) and the human output adds a `Virtual sessions`
 table.
+
+An entry of `agents` is `{"pane_id","agent","state":{"status","session_id",...}}`:
+`agent` is spelled as in `"Claude"`, and `session_id` is the agent's own id of its
+session, `null` until it reports one. These four are what
+[a program can rely on](/cli/programs#finding-the-pane).
 
 ### `tty7 trace [OPTIONS] -- CMD...`
 
