@@ -5862,19 +5862,27 @@ fn contract_send_if_session_sends_to_that_session_alone(daemon: &Daemon) {
         "what the agent read"
     );
 
+    // The server that takes over from this one knows the session as well.
+    tell_the_server(daemon, "restart");
+    let out = paste(session, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let heard = agent.heard_up_to_after(heard.len(), b"\x1b[201~\r").len();
+
     // A question that comes up when the text is in gets no key as its answer,
-    // and that is no case of nothing sent. The keys take several seconds.
-    let keys = ["--key", "up"].repeat(20);
+    // and that is no case of nothing sent. The call ends at the first key after
+    // the report, and has keys for longer than that takes.
+    let keys = ["--key", "up"].repeat(100);
     let out = std::thread::scope(|scope| {
         let sending = scope.spawn(|| paste(session, &keys));
-        agent.heard_up_to_after(heard.len(), b"\x1b[201~");
+        agent.heard_up_to_after(heard, b"\x1b[201~");
         report("permission-request", "waiting", session);
         sending.join().expect("the call ran")
     });
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "no JSON of a failure: {out:?}");
-    let all = std::fs::read(agent.dir.path().join("heard")).expect("what the agent read");
-    assert!(!all[heard.len()..].contains(&b'\r'), "the Enter came last");
+    contract_json(daemon, &["send", &pane, "--key", "C-q", "--json"], b"");
+    let all = agent.heard_up_to(b"\x11");
+    assert!(!all[heard..].contains(&b'\r'), "the Enter came last");
 
     // Another session in the same pane has nothing to do with the first.
     report("session-start", "idle", next_session);
@@ -5985,6 +5993,11 @@ fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
             &["send", &pane, "--stdin", "--paste", "--if-session", "s"],
         ),
         (3, no_server, &["send", &pane, "text", "--if-session", "s"]),
+        (
+            3,
+            server,
+            &["-m", "nowhere", "send", &pane, "text", "--if-session", "s"],
+        ),
     ] {
         let out = contract_call(config_dir, args, b"a text");
         if out.status.code() != Some(code) || !out.stdout.is_empty() || out.stderr.is_empty() {

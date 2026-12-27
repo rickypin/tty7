@@ -353,15 +353,15 @@ pub struct SendArgs {
 
     // For a program that found the pane by its session a moment ago. By now the
     // agent may have ended, and its shell would run the text; or it may have
-    // asked something, and Enter would answer that. Only the server can look and
-    // type with nothing in between.
+    // asked something, and Enter would answer that. Only the server can look right
+    // before it types.
     #[arg(
         long,
         value_name = "ID",
         value_parser = given,
-        help = "Send only if the agent in the pane is in the session with this id (see \
-                `tty7 agents --json`) and does not wait for an answer; otherwise send \
-                nothing and exit 3"
+        help = "Send only while the agent in the pane is in the session with this id (see \
+                `tty7 agents --json`) and does not wait for an answer. Exits 3 if nothing \
+                was sent, and 1 if some of it was, or may have been"
     )]
     pub if_session: Option<String>,
 }

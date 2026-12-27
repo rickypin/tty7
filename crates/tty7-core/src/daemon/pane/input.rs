@@ -787,7 +787,15 @@ mod tests {
     fn a_gate_is_asked_when_the_turn_of_its_input_has_come() {
         let pipe = Pipe::new(0);
         let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        let until = |waiting: usize| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while lock(&input.0.shared.queue).jobs.len() != waiting {
+                assert!(Instant::now() < deadline, "never {waiting} in line");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         input.queue(b"first", false).expect("queued");
+        until(0);
         let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let gate = |open: &Arc<std::sync::atomic::AtomicBool>| -> Option<Gate> {
             let open = open.clone();
@@ -799,13 +807,9 @@ mod tests {
         };
         let waiting = {
             let (input, gate) = (input.clone(), gate(&open));
-            std::thread::spawn(move || input.write_if(b"second", false, SHORT * 20, gate))
+            std::thread::spawn(move || input.write_if(b"second", false, SHORT * 200, gate))
         };
-        let deadline = Instant::now() + SHORT * 20;
-        while lock(&input.0.shared.queue).jobs.is_empty() {
-            assert!(Instant::now() < deadline, "the second never got in line");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until(1);
         open.store(false, Ordering::SeqCst);
         pipe.give(1 << 20);
         let refused = waiting.join().unwrap().expect_err("withheld");
@@ -843,6 +847,21 @@ mod tests {
             .write_if(b"z", false, SHORT, None)
             .expect_err("closed");
         assert!(late.untouched, "{}", late.error);
+    }
+
+    /// A write that hangs goes in once there is room, however long after the
+    /// client was told that it gave up.
+    #[test]
+    fn input_whose_first_piece_hangs_is_not_untouched() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        let hung = input
+            .write_if(b"text", false, SHORT, None)
+            .expect_err("stalled");
+        assert!(!hung.untouched, "{}", hung.error);
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        assert_eq!(pipe.taken(), b"text");
     }
 
     #[test]

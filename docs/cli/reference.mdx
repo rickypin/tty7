@@ -143,7 +143,7 @@ share kept by the *existing* pane, clamped to `0.05`–`0.95` — a `--ratio 70`
 silently becomes `0.95`, not an error; `nan` and `inf` are usage errors. Prints
 `%NN`. JSON: `{"pane"}`.
 
-### `tty7 send [%PANE] [TEXT] [--enter] [--key KEY]… [--if-session ID]`
+### `tty7 send [%PANE] [TEXT] [--enter] [--key KEY]…`
 
 Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key
 enter` — it appends CR to the text, or presses Enter on its own when there is
@@ -201,9 +201,9 @@ host, counts as taken.
 `--if-session ID` sends only to the agent session with that id, the `session_id`
 in `tty7 agents --json`. The server looks right before it types, once for the
 text and once for each key: whether the pane's agent is in that session, still
-has the terminal, and does not wait for an answer. If not, nothing is typed, and
-`send` exits `3`. It exits `3` too for everything else that fails before anything
-was sent, and `1` once something has gone in, or may have. See
+has the terminal, and does not wait for an answer. If not, it types nothing more.
+`send` then exits `3` if nothing was sent, as it does for everything else that
+fails before that, and `1` if something has gone in, or may have. See
 [Only to that session](/cli/programs#only-to-that-session).
 
 With nothing to send, because stdin or the file was empty and there is no key,

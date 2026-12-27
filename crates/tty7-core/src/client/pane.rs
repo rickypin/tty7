@@ -830,6 +830,31 @@ mod tests {
         server.join().expect("server thread");
     }
 
+    /// Its plain `SendInput` would type whatever the session.
+    #[cfg(unix)]
+    #[test]
+    fn input_to_a_session_sends_an_old_daemon_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fake.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let mut old = DaemonVersion::current();
+        old.features.retain(|f| f != FEATURE_INPUT_TO_SESSION);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(ClientMsg::read(&mut stream).unwrap(), ClientMsg::Version);
+            DaemonMsg::Version(old).encode(&mut stream).unwrap();
+            listener
+        });
+        let sent = PaneClient::at(&sock).input_to_session(7, b"text", "one");
+        let Ok(InputSent::Withheld(why)) = sent else {
+            panic!("expected it withheld, got {sent:?}");
+        };
+        assert!(why.contains("too old"), "{why}");
+        let listener = server.join().expect("it was asked for its version");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "it was asked for more");
+    }
+
     #[cfg(unix)]
     #[test]
     fn decision_event_fails_open_on_an_old_daemon_and_reads_the_new_reply() {

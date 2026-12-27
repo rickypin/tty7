@@ -86,10 +86,8 @@ look to the server, which takes it right before it types: once for the text, and
 once more for each key after it. It types only if
 
 - `ID` is what `tty7 agents` gives as the `session_id` of this pane;
-- the status is not `waiting`;
-- the agent is what has the terminal at that moment: it has not ended or been
-  stopped, nor, as far as the server can tell, been started anew since it
-  reported.
+- the session has not ended, and its status is not `waiting`;
+- the agent that reported this session is what has the terminal at that moment.
 
 If one of these is not so before anything has gone in, nothing is sent and the
 call exits 3. If it comes to be so between the text and a key, the rest is not
@@ -97,6 +95,9 @@ sent, and the call exits 1.
 
 What this does not cover:
 
+- The instant between the look and the typing. It is as short as the server can
+  make it, but it is not nothing. In a long text, only the first piece is typed
+  right after the look.
 - What the agent has not reported. It can show a question and say so only a
   moment later.
 - What the agent itself has opened, an editor for one. That is not the agent, but

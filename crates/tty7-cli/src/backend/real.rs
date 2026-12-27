@@ -300,7 +300,12 @@ impl Backend for RealBackend {
         session: &str,
     ) -> Result<Option<String>> {
         let doing = || format!("sending input to pane %{pane}");
-        match self.pane_client()?.input_to_session(pane, &bytes, session) {
+        // No way to the server, to another machine's for one, is nothing sent.
+        let client = match self.pane_client() {
+            Ok(client) => client,
+            Err(e) => return Ok(Some(format!("{e:#}"))),
+        };
+        match client.input_to_session(pane, &bytes, session) {
             Ok(InputSent::Taken) => Ok(None),
             Ok(InputSent::Withheld(why)) => Ok(Some(why)),
             Ok(InputSent::Refused(why)) => Err(anyhow!(why).context(doing())),

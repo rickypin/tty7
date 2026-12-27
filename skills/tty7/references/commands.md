@@ -217,9 +217,9 @@ to say). `--enter` after `--paste` submits the pasted block.
 `--if-session ID` sends only while the pane's agent is in the session with that
 id (`session_id` in `agents --json`), has the terminal and does not wait for an
 answer. The server checks right before it types, for the text and again for each
-key, so the text cannot end up in the shell of an agent that has just ended, nor
-Enter in its permission prompt. Exit 3 means that nothing was sent, whatever the
-reason, and exit 1 that some of it may have been.
+key, so that the text does not end up in the shell of an agent that has ended
+since you looked, nor Enter in a permission prompt. Exit 3 means that nothing was
+sent, whatever the reason, and exit 1 that some of it was, or may have been.
 
 `--key` presses a key instead of typing characters — the arrow keys a
 permission prompt wants, the `escape` that closes a TUI, the `C-c` that stops a

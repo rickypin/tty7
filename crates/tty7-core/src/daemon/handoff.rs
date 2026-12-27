@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::pane::Carried;
+use crate::daemon::pane::{Carried, SessionOf};
 use crate::daemon::protocol::{WinSize, path_bytes, path_from, path_text};
 
 /// The flag that tells a starting daemon it is the far side of a handoff. Its
@@ -137,6 +137,10 @@ struct PaneRecord {
     agent_argv: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
+    #[serde(default)]
+    session_pid: Option<u32>,
+    #[serde(default)]
+    session_over: bool,
     #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
@@ -360,6 +364,8 @@ pub fn stage(panes: &[Carried]) -> std::io::Result<Staged> {
             agent_pid: pane.agent_pid,
             agent_argv: pane.agent_argv.clone(),
             agent_session: pane.agent_session.clone(),
+            session_pid: pane.session_of.pid,
+            session_over: pane.session_of.over,
             head_modes: pane.head_modes.clone(),
             ring_len: encoded.len() as u32,
         });
@@ -554,6 +560,11 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             agent_pid: record.agent_pid,
             agent_argv: record.agent_argv,
             agent_session: record.agent_session,
+            session_of: SessionOf {
+                // An older image says only what was in front.
+                pid: record.session_pid.or(record.agent_pid),
+                over: record.session_over,
+            },
             head_modes: record.head_modes,
         });
     }
@@ -600,6 +611,7 @@ mod tests {
             agent_pid: None,
             agent_argv: None,
             agent_session: None,
+            session_of: SessionOf::default(),
             head_modes: None,
         }
     }
@@ -853,6 +865,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The next image cannot find out whose session it was handed.
+    #[test]
+    fn a_handed_off_session_keeps_the_process_it_belongs_to() {
+        let mut pane = carried(7, 31, b"");
+        pane.agent_pid = Some(5151);
+        let of = |pane: &Carried| cross(std::slice::from_ref(pane), 8).panes[0].session_of;
+        for session_of in [
+            SessionOf {
+                pid: Some(6161),
+                over: false,
+            },
+            SessionOf {
+                pid: Some(5151),
+                over: true,
+            },
+        ] {
+            pane.session_of = session_of;
+            assert_eq!(of(&pane), session_of);
+        }
+        // As from an image that does not say.
+        pane.session_of = SessionOf::default();
+        assert_eq!(of(&pane).pid, Some(5151));
     }
 
     #[test]
