@@ -3522,7 +3522,7 @@ impl DaemonPane {
         {
             apply_foreground_probe(&mut st, front);
         }
-        apply_agent_signals(&mut st, vec![event], hook, reporter, None, None);
+        apply_agent_signals(&mut st, vec![event], hook, reporter, None);
         let after = observed_facts(&st);
         drop(st);
         if !self.shutting_down.load(Ordering::SeqCst) && facts_changed(&before, &after) {
@@ -4632,28 +4632,38 @@ pub struct SessionOf {
 }
 
 impl SessionOf {
-    /// A report of `kind` named the session, the `same` as before or another one.
-    /// `reporter` is the process it is known to be from, and `front` what was in
-    /// front then.
+    /// `event` was reported while the pane had `known` as the id. `says` is the
+    /// process that the report names, and `front` the agent in front when it came.
+    ///
+    /// A report can be a late one, of an agent that has ended, and what is in front
+    /// by now is another. So it says whose the session is if it names the process in
+    /// front. One that does not leaves that as it is, unless a session begins with
+    /// it or is the first that the pane hears of.
     fn reported(
         &mut self,
-        kind: crate::core::cli_agent::AgentEventKind,
-        same: bool,
-        reporter: Option<u32>,
+        event: &crate::core::cli_agent::AgentEvent,
+        known: Option<&str>,
+        says: Option<u32>,
         front: Option<u32>,
     ) {
         use crate::core::cli_agent::AgentEventKind;
-        // Without a process it can be a late one, of an agent that has ended, and
-        // what is in front by now is another.
-        let kept = self.pid.filter(|_| same);
-        let pid = reporter.or(kept).or(front);
-        // So can one that comes after the end, unless it is of a new beginning.
-        let begins = matches!(
-            kind,
-            AgentEventKind::SessionStart | AgentEventKind::PromptSubmit
-        );
-        self.over &= same && pid == self.pid && !begins;
-        self.pid = pid;
+        if let Some(id) = event.session_id.as_deref() {
+            let same = known == Some(id);
+            let begins = matches!(
+                event.kind,
+                AgentEventKind::SessionStart | AgentEventKind::PromptSubmit
+            );
+            let pid = says
+                .filter(|_| says == front)
+                .or(self.pid.filter(|_| same))
+                .or(front.filter(|_| begins || known.is_none()));
+            self.over &= same && pid == self.pid && !begins;
+            self.pid = pid;
+        }
+        self.over |= matches!(
+            event.kind,
+            AgentEventKind::SessionEnd | AgentEventKind::SessionShutdown
+        ) && (says.is_none() || says == self.pid);
     }
 }
 
@@ -5071,7 +5081,6 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
         st,
         signals.agent_events,
         None,
-        None,
         signals.front,
         signals.notification,
     );
@@ -5182,14 +5191,13 @@ fn expire_stale_agent(st: &mut PaneState, now: std::time::Instant) {
 }
 
 /// `hook` is all of the one report that `events` then holds, when it did not come
-/// through the terminal, which gets less of it. `reporter` is the process they say
-/// they are from, if it is the agent in front of the pane, and `front` whatever agent
-/// was found there when they came.
+/// through the terminal, which gets less of it. `front` is the agent found in front
+/// of the pane when they came, if one was looked for: with a `hook`, the one that it
+/// names.
 fn apply_agent_signals(
     st: &mut PaneState,
     events: Vec<crate::core::cli_agent::AgentEvent>,
     hook: Option<&crate::core::agent_hook_route::HookPayload>,
-    reporter: Option<u32>,
     front: Option<u32>,
     notification: Option<String>,
 ) {
@@ -5268,14 +5276,11 @@ fn apply_agent_signals(
         }
         let asks = (sess.message.clone(), sess.prompt.clone());
         sess.apply_event(event);
-        if event.session_id.is_some() {
-            let same = event.session_id == known;
-            st.session_of
-                .reported(event.kind, same, reporter, front.or(st.agent_pid));
-        }
-        st.session_of.over |= matches!(
-            event.kind,
-            AgentEventKind::SessionEnd | AgentEventKind::SessionShutdown
+        st.session_of.reported(
+            event,
+            known.as_deref(),
+            hook.and_then(|hook| hook.agent_pid),
+            front.or(st.agent_pid),
         );
         if event.kind == AgentEventKind::ToolComplete
             && request == Request::Open
@@ -6974,35 +6979,67 @@ mod tests {
     }
 
     #[test]
-    fn a_report_that_names_no_process_moves_no_session_to_another() {
-        use crate::core::cli_agent::AgentEventKind::{PromptSubmit, SessionStart, Stop};
+    fn a_late_report_moves_no_session_to_the_agent_in_front_by_then() {
+        use crate::core::cli_agent::AgentEventKind::{
+            PromptSubmit, SessionEnd, SessionStart, Stop,
+        };
         let of = |pid, over| SessionOf { pid, over };
-        let running = of(Some(11), false);
+        let (first, second, unknown) = (of(Some(11), false), of(Some(12), false), of(None, false));
         let ended = of(Some(11), true);
-        let unknown = of(None, false);
-        // What is kept, the report, whether it names the same session, whom it is
-        // from, what is in front, and what is kept then.
-        for (before, kind, same, reporter, front, after) in [
-            (running, Stop, true, None, Some(12), running),
-            (running, SessionStart, true, None, Some(12), running),
-            (running, Stop, true, Some(12), Some(12), of(Some(12), false)),
-            (running, Stop, false, None, Some(12), of(Some(12), false)),
-            (running, Stop, false, None, None, unknown),
-            (unknown, Stop, true, None, Some(12), of(Some(12), false)),
-            (ended, Stop, true, None, Some(12), ended),
-            (ended, Stop, true, Some(11), Some(11), ended),
-            (ended, SessionStart, true, Some(11), Some(11), running),
-            (ended, PromptSubmit, true, None, Some(11), running),
-            (ended, Stop, true, Some(12), Some(12), of(Some(12), false)),
-            (ended, Stop, false, Some(11), Some(11), running),
+        let (one, two) = (Some("one"), Some("two"));
+        // Whose the session "one" is, the report, the session it names, the process
+        // it names, what is in front, and whose the session is then.
+        for (before, kind, id, says, front, after) in [
+            // It names the process in front.
+            (first, Stop, one, Some(12), Some(12), second),
+            (first, Stop, two, Some(12), Some(12), second),
+            (ended, Stop, one, Some(12), Some(12), second),
+            // It names one that is not, or none.
+            (first, Stop, one, Some(11), Some(12), first),
+            (first, SessionStart, one, Some(11), Some(12), first),
+            (first, Stop, one, None, Some(12), first),
+            (first, Stop, None, None, Some(12), first),
+            (first, Stop, two, None, Some(12), unknown),
+            (first, SessionStart, two, None, Some(12), second),
+            (first, PromptSubmit, two, None, Some(12), second),
+            (first, PromptSubmit, two, None, None, unknown),
+            (unknown, Stop, one, None, Some(12), unknown),
+            (unknown, PromptSubmit, one, None, Some(12), second),
+            // The end, and what comes after it.
+            (first, SessionEnd, one, Some(11), Some(11), ended),
+            (first, SessionEnd, one, Some(11), Some(12), ended),
+            (first, SessionEnd, one, None, Some(11), ended),
+            (first, SessionEnd, None, None, Some(11), ended),
+            (second, SessionEnd, one, Some(11), Some(12), second),
+            (ended, Stop, one, Some(11), Some(11), ended),
+            (ended, Stop, one, None, Some(12), ended),
+            (ended, Stop, None, None, Some(11), ended),
+            (ended, SessionStart, one, Some(11), Some(11), first),
+            (ended, PromptSubmit, one, None, Some(11), first),
+            (ended, Stop, two, Some(11), Some(11), first),
         ] {
+            let event = crate::core::cli_agent::AgentEvent {
+                agent: None,
+                kind,
+                session_id: id.map(String::from),
+                message: None,
+                cwd: None,
+                source: None,
+                readout: Default::default(),
+                prompt: None,
+                interrupted: false,
+            };
             let mut kept = before;
-            kept.reported(kind, same, reporter, front);
-            assert_eq!(
-                kept, after,
-                "{before:?}: {kind:?}, {same}, {reporter:?}, {front:?}"
-            );
+            kept.reported(&event, one, says, front);
+            assert_eq!(kept, after, "{before:?}: {event:?}, {says:?}, {front:?}");
         }
+        // The first session that the pane hears of.
+        let mut kept = SessionOf::default();
+        let heard = crate::core::cli_agent::parse_agent_event_body(
+            br#"{"v":1,"agent":"claude","event":"stop","session_id":"one"}"#,
+        );
+        kept.reported(&heard.expect("a report"), None, None, Some(12));
+        assert_eq!(kept, second);
     }
 
     /// The process of the agent before must not stand in the way of the next one,
@@ -9111,7 +9148,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_ne!(st.agent_clock.generation, before);
         assert!(st.agent_clock.last_event.is_some());
@@ -9144,7 +9180,6 @@ mod tests {
                 event(AgentEventKind::PromptSubmit),
                 event(AgentEventKind::Stop),
             ],
-            None,
             None,
             None,
             None,
