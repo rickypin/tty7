@@ -125,7 +125,7 @@ With `--json`, one JSON object, only when the call succeeded:
 | Code | `tty7 agents --json` | `tty7 send` |
 |---|---|---|
 | `0` | The list is on stdout. | The terminal of the pane has taken all of it. |
-| `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; or **only part of the text went in**. |
+| `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; the address is not one; the call names neither a text nor a key; the text to paste is empty; or **only part of the text went in**. |
 | `2` | The call itself is wrong: an unknown option. | The call itself is wrong, and nothing was sent: an unknown option or key, a text after the address next to `--stdin`, an address that is empty or blank. |
 
 If a call fails, nothing is on stdout, also with `--json`, and the reason is on
@@ -167,9 +167,9 @@ first. Look at the pane, or have a person look.
   and can change. `tty7 agents --json`, asked again, gives a hint: if that fails
   too, it is probably the server, and if the pane is not in the list any more, its
   agent has probably ended.
-- **That a `send` of nothing finds anything out.** With an empty stdin and no
-  key to press, there is nothing to send, and the call exits 0 without looking
-  for the pane or the server. With `--paste`, an empty text is refused.
+- **That a `send` that exits 0 has sent something.** With an empty stdin and no
+  key to press, there is nothing to send, and the call exits 0 if the pane is
+  there. With `--paste`, an empty text is refused.
 - **The order of the entries, and any other field.** New fields can come at any
   time, and in every object. Leave alone what you do not know.
 - **How long a call takes.** One with `--paste` takes some tenths of a second. A

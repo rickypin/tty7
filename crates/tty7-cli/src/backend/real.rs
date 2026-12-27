@@ -41,6 +41,21 @@ const REPROMPT_SETTLE: Duration = Duration::from_millis(750);
 const NOT_RUNNING: &str =
     "could not reach the tty7 server on this machine — `tty7 server start` brings one up";
 
+/// What went wrong while `doing` something over the pane socket. Nothing but
+/// making the connection fails in these two ways: what the server refuses comes
+/// back as its words.
+fn over_the_pane_socket(e: std::io::Error, doing: String) -> anyhow::Error {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let unreachable = matches!(e.kind(), NotFound | ConnectionRefused);
+    let e = anyhow!(e);
+    let e = if unreachable {
+        e.context(NOT_RUNNING)
+    } else {
+        e
+    };
+    e.context(doing)
+}
+
 /// The connections of one attempt to reach the server again. Neither making
 /// one nor its handshake has a time limit, and shutting them is what ends an
 /// attempt that takes too long. `None` once that is done.
@@ -274,7 +289,7 @@ impl Backend for RealBackend {
     fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()> {
         self.pane_client()?
             .send_input(pane, &bytes)
-            .with_context(|| format!("sending input to pane %{pane}"))?;
+            .map_err(|e| over_the_pane_socket(e, format!("sending input to pane %{pane}")))?;
         Ok(())
     }
 
@@ -282,7 +297,7 @@ impl Backend for RealBackend {
         let mut session = self
             .pane_client()?
             .observe(pane, SESSION_SIZE)
-            .with_context(|| format!("observing pane %{pane}"))?;
+            .map_err(|e| over_the_pane_socket(e, format!("observing pane %{pane}")))?;
         // Best effort throughout: once the pane is gone the daemon closes the
         // connection, and setsockopt on a peerless socket fails (EINVAL on
         // macOS). That must not turn a completed capture into an error — the
@@ -319,8 +334,9 @@ impl Backend for RealBackend {
     }
 
     fn procs(&mut self, pane: u64) -> Result<PaneProcs> {
-        let procs = self.pane_client()?.procs(pane)?;
-        Ok(procs)
+        self.pane_client()?
+            .procs(pane)
+            .map_err(|e| over_the_pane_socket(e, format!("asking what runs in pane %{pane}")))
     }
 
     fn agent_hooks_state(&mut self, agent: HookAgent) -> Option<HooksState> {
@@ -435,8 +451,9 @@ impl Backend for RealBackend {
         // for the pane's state — the daemon sends its prompt report last.
         let mut session = self
             .pane_client()
-            .and_then(|panes| Ok(panes.observe(pane, SESSION_SIZE)?))
-            .with_context(|| untyped("observing"))?;
+            .with_context(|| untyped("observing"))?
+            .observe(pane, SESSION_SIZE)
+            .map_err(|e| over_the_pane_socket(e, untyped("observing")))?;
         let mut size = SESSION_SIZE;
         // (integration active, at a prompt), as the daemon last reported them.
         let mut prompt: Option<(bool, bool)> = None;
