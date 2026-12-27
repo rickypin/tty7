@@ -266,6 +266,11 @@ fn main() {
         ),
         #[cfg(unix)]
         (
+            "send_and_capture_say_what_is_missing",
+            send_and_capture_say_what_is_missing,
+        ),
+        #[cfg(unix)]
+        (
             "contract_agents_finds_the_pane_of_a_session",
             contract_agents_finds_the_pane_of_a_session,
         ),
@@ -5390,6 +5395,35 @@ fn ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace(daemon: &Daemo
     );
 }
 
+#[cfg(unix)]
+fn send_and_capture_say_what_is_missing(daemon: &Daemon) {
+    let no_server = tempfile::tempdir().expect("a config directory without a server");
+    for args in [
+        &["send", "%1", "text"][..],
+        &["send", "%1", "text", "--paste"],
+        &["send", "%1", "--stdin"],
+        &["capture", "%1"],
+        &["exec", "%1", "--", "true"],
+    ] {
+        let out = contract_call(no_server.path(), args, b"");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(
+            said.contains("could not reach the tty7 server") && said.contains("pane %1"),
+            "{args:?}: {said}"
+        );
+    }
+
+    let paste = ["send", "%999999", "text", "--paste"];
+    let out = contract_call(daemon.dir.path(), &paste, b"");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        said.contains("no such pane 999999") && !said.contains("too old"),
+        "it is the pane that is missing: {said}"
+    );
+}
+
 // What `docs/cli/programs.mdx` promises to a program that calls `tty7 agents`
 // and `tty7 send`. A test here that goes red means that such a program breaks:
 // put the behaviour back, or change the page and tell those who rely on it.
@@ -5805,6 +5839,9 @@ fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
             &["send", "%999999", "--stdin", "--paste", "--enter", "--json"],
         ),
         (1, server, &["send", &closed, "--key", "C-s", "--json"]),
+        // An address that is none, and nothing to type or press.
+        (1, server, &["send", "%3x", "--stdin", "--paste", "--enter"]),
+        (1, server, &["send", &pane]),
         // The server is not there.
         (1, no_server, &["agents", "--json"]),
         (1, no_server, &["send", &pane, "--key", "C-s", "--json"]),
@@ -5820,6 +5857,17 @@ fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // With nothing to send, the pane has to be there all the same.
+    let nothing = |config_dir, pane: &str, more: &[&str]| {
+        let args = [&["send", pane, "--stdin", "--json"], more].concat();
+        contract_call(config_dir, &args, b"").status.code()
+    };
+    assert_eq!(nothing(server, &pane, &[]), Some(0));
+    assert_eq!(nothing(server, &closed, &[]), Some(1));
+    assert_eq!(nothing(no_server, &pane, &[]), Some(1));
+    assert_eq!(nothing(server, &pane, &["--paste"]), Some(1), "refused");
+
     for endpoint in ["control.sock", "daemon.sock"] {
         assert!(
             !no_server.join(endpoint).exists(),

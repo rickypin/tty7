@@ -51,8 +51,8 @@ leaves no argument at all, which looks like an address left out on purpose.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the command failed; the reason is one line on stderr, prefixed `tty7:` |
-| 2 | usage error (clap) — unknown verb, missing argument, bad type |
+| 1 | the command failed; the reason is one line on stderr, prefixed `tty7:`. Also an address that is none (`%3x`), and a `send` with nothing to type or press |
+| 2 | usage error — unknown verb or option, missing argument, a value the option does not take, a blank address. Nothing was done |
 | 124 | `tty7 wait` or `tty7 exec` gave up — the `timeout(1)` convention, so "not yet" is distinguishable from "broken" |
 | 141 | Unix only: the reader hung up (`| head -1`) and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |
 | *other* | only from `tty7 run` and `tty7 exec`, which pass the command's exit code through |
@@ -204,9 +204,10 @@ tty7: `docker login --password-stdin`, `ssh-add` and `gpg` turn echo off.
 
 `--paste` sends the text as the GUI sends a paste. When the pane has switched on
 bracketed paste (mode 2004 — shells at their prompt and most TUIs do), the text
-is wrapped in `ESC[200~ … ESC[201~` with CRLF folded to LF and every ESC byte
-stripped, so the text cannot end the paste early; multi-line text then lands as
-one block instead of running a line at a time. When the pane has not, the text
+is wrapped in `ESC[200~ … ESC[201~` with CRLF folded to LF and every ASCII
+control character but tabs and line breaks stripped, ESC among them, so the text
+cannot end the paste early; multi-line text then lands as one block instead of
+running a line at a time. When the pane has not, the text
 goes unframed with each line break sent as Enter — what a paste into such a pane
 has always done — and a note goes to stderr. `bracketed` says which was sent;
 `bracketed_paste_mode` is what the pane reported (`null` from a server too old

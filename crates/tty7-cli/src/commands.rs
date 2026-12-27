@@ -817,6 +817,21 @@ fn deliver(
         None
     };
     let bracketed = mode == Some(true);
+    let wire = if args.paste {
+        tty7_core::core::paste::paste_bytes(bytes, bracketed)
+    } else {
+        bytes.to_vec()
+    };
+
+    let mut already_wrote = false;
+    // With nothing to send at all, sending that still finds out whether there
+    // is such a pane.
+    if !wire.is_empty() || pressed.is_empty() {
+        backend.send_input(pane, wire)?;
+        already_wrote = true;
+    }
+    // Only once the text has gone: a pane that is not there has no mode either,
+    // and would pass for one on an old server.
     if args.paste && !bracketed {
         eprintln!(
             "tty7: pane %{pane} {} bracketed paste, so the text went unframed — each line \
@@ -827,17 +842,6 @@ fn deliver(
                 "has not switched on"
             }
         );
-    }
-    let wire = if args.paste {
-        tty7_core::core::paste::paste_bytes(bytes, bracketed)
-    } else {
-        bytes.to_vec()
-    };
-
-    let mut already_wrote = false;
-    if !wire.is_empty() {
-        backend.send_input(pane, wire)?;
-        already_wrote = true;
     }
     for key in &pressed {
         // Raw-mode TUIs detect a fast stream as pasted input and intentionally
