@@ -439,10 +439,19 @@ impl StatusIndex {
 
     /// Insert one path and roll it up through every ancestor. Exposed so the
     /// builder and its tests share exactly one definition of the walk.
+    ///
+    /// A path that is gone from the index while a file is there, as after
+    /// `git rm --cached`, has two records, one deleted and one untracked. The
+    /// row is the file's, so it is not shown as gone.
     pub fn insert(&mut self, repo_rel: &str, status: DecoStatus) {
         self.files
             .entry(repo_rel.to_string())
-            .and_modify(|slot| *slot = (*slot).max(status))
+            .and_modify(|slot| {
+                *slot = match ((*slot).min(status), (*slot).max(status)) {
+                    (DecoStatus::Untracked, DecoStatus::Deleted) => DecoStatus::Untracked,
+                    (_, worse) => worse,
+                }
+            })
             .or_insert(status);
         self.rollup(repo_rel, status);
     }
@@ -1541,6 +1550,23 @@ mod tests {
 
         assert_eq!(index.file("a.rs"), Some(DecoStatus::Untracked));
         assert_eq!(index.file("b.rs"), Some(DecoStatus::Renamed));
+    }
+
+    /// `git rm --cached a.rs`: gone from the index, and still on disk.
+    #[test]
+    fn a_file_only_taken_out_of_the_index_decorates_as_untracked() {
+        let gone = ordinary("D.", "src/a.rs");
+        let there = rec(&["? src/a.rs"]);
+        for records in [[&gone, &there], [&there, &gone]] {
+            let mut stdout = head_records();
+            stdout.extend(records.into_iter().flatten());
+            stdout.extend(ordinary("D.", "src/b.rs"));
+            let index = StatusIndex::build(&status_of(&stdout));
+
+            assert_eq!(index.file("src/a.rs"), Some(DecoStatus::Untracked));
+            assert_eq!(index.file("src/b.rs"), Some(DecoStatus::Deleted));
+            assert!(index.dir("src").unwrap().changed);
+        }
     }
 
     /// `--ignored` is not passed today; the parser is future-proofed for it,
