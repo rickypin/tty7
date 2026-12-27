@@ -58,11 +58,11 @@ none:
 | `pane_id` | The number of the pane. As an address for `send`, put a `%` in front: `%83`. |
 | `agent` | Which agent it is: `"Claude"` for Claude Code. Spelled with the capital, unlike the names elsewhere in tty7. `null` if this `tty7` does not know the agent. |
 | `state.status` | What the agent is at, see below. |
-| `state.session_id` | The agent's own id of its session: the last one that it reported, or the one that its command line said to resume. `null` as long as there is neither. |
+| `state.session_id` | The agent's own id of its session: the last one that it reported or, for some agents, the one that their command line resumes. `null` as long as there is neither. |
 
 | `state.status` | Meaning |
 |---|---|
-| `idle` | It has not started a turn, or has said nothing for so long that tty7 no longer takes it to be at work. |
+| `idle` | It has not started a turn, its session has ended, or it has said nothing for so long that tty7 no longer takes it to be at work. |
 | `working` | It is in the middle of a turn. What it does with a message that comes now is up to the agent. |
 | `waiting` | It needs an answer from a person: a permission, a question. **Do not send**: what you send would go to that question. |
 | `done` | Its turn is over. |
@@ -156,17 +156,17 @@ first. Look at the pane, or have a person look.
   runs it as a command.
 - **That the status is what the agent is at.** It can lag behind the screen, and
   an agent that has ended can stay in the list for a while. Some of it is what
-  tty7 concludes: a turn counts as `done` after Esc or Ctrl-C if the agent says
-  nothing more, and a notification from an agent without status hooks counts as
-  `waiting`. A status from a server newer than your `tty7`, which this `tty7`
+  tty7 concludes: a turn can count as `done` after Esc or Ctrl-C if the agent
+  says nothing more, and a notification from an agent without status hooks counts
+  as `waiting`. A status from a server newer than your `tty7`, which this `tty7`
   does not know, comes out as `idle`.
 - **That a session is in one pane only.** Two panes can have the same
   `session_id`, if somebody resumed the session in a second one. Do not guess
   between them.
 - **Which failure an exit code 1 stands for.** The text on stderr is for people,
-  and can change. `tty7 agents --json`, asked again, tells most of it: if that
-  fails too, it is the server, and if the pane is not in the list any more, it is
-  gone or its agent is.
+  and can change. `tty7 agents --json`, asked again, gives a hint: if that fails
+  too, it is probably the server, and if the pane is not in the list any more, its
+  agent has probably ended.
 - **That a `send` of nothing finds anything out.** With an empty stdin and no
   key to press, there is nothing to send, and the call exits 0 without looking
   for the pane or the server. With `--paste`, an empty text is refused.
