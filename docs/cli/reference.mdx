@@ -42,7 +42,7 @@ all, and no command can tell that from an address left out on purpose.
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | The command failed; one line on stderr, prefixed `tty7:`. Also a call that `tty7` could read but not carry out as it stands: an address that is none (`%3x`), or a `send` with nothing to type or press |
+| `1` | The command failed; one line on stderr, prefixed `tty7:`. Also a call that `tty7` could read but not carry out as it stands: an address that is none (`%3x`), or a `send` that names neither a text nor a key |
 | `2` | Usage error: an unknown verb or option, a missing argument, a value that an option does not take, or an address left blank. Nothing was done |
 | `124` | `tty7 wait` or `tty7 exec` timed out (the `timeout(1)` convention) |
 | `141` | Unix only: the reader hung up — piping into `head -1`, say — and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |

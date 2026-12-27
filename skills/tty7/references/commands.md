@@ -51,7 +51,7 @@ leaves no argument at all, which looks like an address left out on purpose.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the command failed; the reason is one line on stderr, prefixed `tty7:`. Also an address that is none (`%3x`), and a `send` with nothing to type or press |
+| 1 | the command failed; the reason is one line on stderr, prefixed `tty7:`. Also an address that is none (`%3x`), and a `send` that names neither a text nor a key |
 | 2 | usage error — unknown verb or option, missing argument, a value the option does not take, a blank address. Nothing was done |
 | 124 | `tty7 wait` or `tty7 exec` gave up — the `timeout(1)` convention, so "not yet" is distinguishable from "broken" |
 | 141 | Unix only: the reader hung up (`| head -1`) and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |

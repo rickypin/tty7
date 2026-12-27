@@ -125,7 +125,7 @@ With `--json`, one JSON object, only when the call succeeded:
 | Code | `tty7 agents --json` | `tty7 send` |
 |---|---|---|
 | `0` | The list is on stdout. | The terminal of the pane has taken all of it. |
-| `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; the address is not one; there is nothing to paste; or **only part of the text went in**. |
+| `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; the address is not one; the call names neither a text nor a key; the text to paste is empty; or **only part of the text went in**. |
 | `2` | The call itself is wrong: an unknown option. | The call itself is wrong, and nothing was sent: an unknown option or key, a text after the address next to `--stdin`, an address that is empty or blank. |
 
 If a call fails, nothing is on stdout, also with `--json`, and the reason is on

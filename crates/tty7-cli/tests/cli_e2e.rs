@@ -2007,7 +2007,11 @@ fn send_paste_asks_the_pane_for_its_bracketed_paste_mode(daemon: &Daemon) {
     let address = format!("%{pane}");
 
     // Off to begin with: nothing in the pane has asked for it.
-    let json = daemon.run_json(&["send", &address, "tty7_e2e_one\ntty7_e2e_two", "--paste"]);
+    let two_lines = "tty7_e2e_one\ntty7_e2e_two";
+    let out = daemon.run(&["send", &address, two_lines, "--paste", "--json"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("the text went unframed"), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
     assert_eq!(json["bracketed_paste_mode"], false, "{json}");
     assert_eq!(json["bracketed"], false, "{json}");
     await_capture(daemon, &address, "tty7_e2e_two");
@@ -5419,8 +5423,8 @@ fn send_and_capture_say_what_is_missing(daemon: &Daemon) {
     let said = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(
-        said.contains("no such pane 999999") && !said.contains("too old"),
-        "it is the pane that is missing: {said}"
+        said.contains("no such pane 999999") && said.lines().count() == 1,
+        "it is the pane that is missing, and nothing else is said: {said}"
     );
 }
 
