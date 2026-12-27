@@ -68,6 +68,16 @@ pub trait Backend {
 
     fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()>;
 
+    /// [`Self::send_input`], only if the pane's agent is in `session` and does
+    /// not wait for the user when the input goes in. `Some` says why nothing of
+    /// it did; after an error, some of it may have.
+    fn send_input_to_session(
+        &mut self,
+        pane: u64,
+        bytes: Vec<u8>,
+        session: &str,
+    ) -> Result<Option<String>>;
+
     /// The pane's replay: the newest segment, or every one with `scrollback`.
     fn capture(&mut self, pane: u64, scrollback: bool) -> Result<Vec<CaptureSegment>>;
 
@@ -136,6 +146,11 @@ pub mod mock {
         pub remote: bool,
         pub next_spawn_id: u64,
         pub sent: Vec<(u64, Vec<u8>)>,
+        /// What becomes of input to a session, one after the other; past the
+        /// last of these, it goes in.
+        pub to_session: VecDeque<Result<Option<String>>>,
+        /// The sessions that input was sent to.
+        pub sessions_asked: Vec<String>,
         /// When each of [`Self::sent`] went.
         pub sent_at: Vec<std::time::Instant>,
         pub captured: Vec<(u64, bool)>,
@@ -184,6 +199,8 @@ pub mod mock {
                 next_spawn_id: 6,
                 sent: Vec::new(),
                 sent_at: Vec::new(),
+                to_session: VecDeque::new(),
+                sessions_asked: Vec::new(),
                 captured: Vec::new(),
                 capture_segments: Vec::new(),
                 procs_calls: Vec::new(),
@@ -317,6 +334,19 @@ pub mod mock {
             self.sent.push((pane, bytes));
             self.sent_at.push(std::time::Instant::now());
             Ok(())
+        }
+
+        fn send_input_to_session(
+            &mut self,
+            pane: u64,
+            bytes: Vec<u8>,
+            session: &str,
+        ) -> Result<Option<String>> {
+            self.sessions_asked.push(session.to_string());
+            match self.to_session.pop_front() {
+                None | Some(Ok(None)) => self.send_input(pane, bytes).map(|()| None),
+                Some(other) => other,
+            }
         }
 
         fn capture(&mut self, pane: u64, scrollback: bool) -> Result<Vec<CaptureSegment>> {

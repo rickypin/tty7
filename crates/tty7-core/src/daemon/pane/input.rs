@@ -130,8 +130,21 @@ impl Shut {
     }
 }
 
+/// Whether an input is still to go in, asked on the writer thread when its turn
+/// has come, before any of it is written. An error says why it is not.
+pub(super) type Gate = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Input that did not go in as a whole.
+#[derive(Debug)]
+pub struct NotWritten {
+    pub error: std::io::Error,
+    /// None of it went in, and none will.
+    pub untouched: bool,
+}
+
 struct Job {
     bytes: Vec<u8>,
+    gate: Option<Gate>,
     /// Whether this input is an interrupt key for the pane's agent, to be
     /// acted on once it is written.
     interrupt: bool,
@@ -157,6 +170,8 @@ enum End {
     /// Not written in full, for a reason other than the write failing: the
     /// pane ended, or the client gave up.
     Dropped(String),
+    /// Its [`Gate`] said no.
+    Withheld(String),
 }
 
 impl PaneInput {
@@ -193,7 +208,7 @@ impl PaneInput {
     /// has ended, its input thread is not running, or too much earlier input
     /// is still waiting.
     pub(super) fn queue(&self, bytes: &[u8], interrupt: bool) -> std::io::Result<()> {
-        self.0.shared.enqueue(bytes, interrupt).map(|_| ())
+        self.0.shared.enqueue(bytes, interrupt, None).map(|_| ())
     }
 
     /// Queue `bytes` and wait until they are written. Gives up once no write
@@ -205,8 +220,29 @@ impl PaneInput {
         interrupt: bool,
         stall: Duration,
     ) -> std::io::Result<()> {
+        self.write_if(bytes, interrupt, stall, None)
+            .map_err(|e| e.error)
+    }
+
+    /// [`Self::write`], if `gate` lets it in.
+    pub(super) fn write_if(
+        &self,
+        bytes: &[u8],
+        interrupt: bool,
+        stall: Duration,
+        gate: Option<Gate>,
+    ) -> Result<(), NotWritten> {
+        let not_written = |written: usize, in_flight: usize, total: usize, why: &str| NotWritten {
+            error: std::io::Error::other(went_in(written, in_flight, total, why)),
+            untouched: written + in_flight == 0,
+        };
         let shared = &self.0.shared;
-        let job = shared.enqueue(bytes, interrupt)?;
+        let job = shared
+            .enqueue(bytes, interrupt, gate)
+            .map_err(|error| NotWritten {
+                error,
+                untouched: true,
+            })?;
         let total = job.bytes.len();
         let mut progress = lock(&job.progress);
         let mut seen = shared.typed.load(Ordering::SeqCst);
@@ -214,21 +250,26 @@ impl PaneInput {
         loop {
             match &progress.end {
                 Some(End::Written) => return Ok(()),
+                // How much of the write that failed went in is not known.
                 Some(End::Failed(e)) => {
-                    return Err(std::io::Error::other(went_in(
-                        progress.written,
-                        progress.in_flight,
-                        total,
-                        e,
-                    )));
+                    return Err(NotWritten {
+                        untouched: false,
+                        ..not_written(progress.written, progress.in_flight, total, e)
+                    });
                 }
                 Some(End::Dropped(why)) => {
-                    return Err(std::io::Error::other(went_in(
+                    return Err(not_written(
                         progress.written,
                         progress.in_flight,
                         total,
                         why,
-                    )));
+                    ));
+                }
+                Some(End::Withheld(why)) => {
+                    return Err(NotWritten {
+                        error: std::io::Error::other(why.clone()),
+                        untouched: true,
+                    });
                 }
                 None => {}
             }
@@ -239,12 +280,12 @@ impl PaneInput {
             }
             // A writer thread that stopped on a panic will never finish this.
             if lock(&shared.queue).closed == Some(Shut::NoWriter) {
-                return Err(std::io::Error::other(went_in(
+                return Err(not_written(
                     progress.written,
                     progress.in_flight,
                     total,
                     Shut::NoWriter.dropped(),
-                )));
+                ));
             }
             let still = moved.elapsed();
             if still >= stall {
@@ -261,12 +302,12 @@ impl PaneInput {
                 } else {
                     0
                 };
-                return Err(std::io::Error::other(went_in(
+                return Err(not_written(
                     written,
                     in_flight,
                     total,
                     &stalled(stall, total - gone - closing, closing > 0),
-                )));
+                ));
             }
             let wait = (stall - still).min(WAIT_TICK);
             progress = job
@@ -377,11 +418,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn enqueue(&self, bytes: &[u8], interrupt: bool) -> std::io::Result<Arc<Job>> {
+    fn enqueue(
+        &self,
+        bytes: &[u8],
+        interrupt: bool,
+        gate: Option<Gate>,
+    ) -> std::io::Result<Arc<Job>> {
         // Asked before the copy too, so input refused is not copied first.
         Self::admit(&lock(&self.queue), bytes.len())?;
         let job = Arc::new(Job {
             bytes: bytes.to_vec(),
+            gate,
             interrupt,
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
@@ -543,6 +590,11 @@ impl Shared {
     }
 
     fn write_job(&self, job: &Job) -> End {
+        if let Some(gate) = &job.gate
+            && let Err(why) = gate()
+        {
+            return End::Withheld(why);
+        }
         let total = job.bytes.len();
         let mut offset = 0;
         loop {
@@ -727,6 +779,70 @@ mod tests {
         input.write(&bytes, false, SHORT).expect("written");
         assert_eq!(pipe.taken(), bytes);
         assert_eq!(pipe.0.0.lock().unwrap().writes, 4, "in chunks of CHUNK");
+    }
+
+    /// Asked when the input would go in, not when it was handed over: what is
+    /// true then can be over by the time the input ahead of it is through.
+    #[test]
+    fn a_gate_is_asked_when_the_turn_of_its_input_has_come() {
+        let pipe = Pipe::new(0);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        input.queue(b"first", false).expect("queued");
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = |open: &Arc<std::sync::atomic::AtomicBool>| -> Option<Gate> {
+            let open = open.clone();
+            Some(Box::new(move || {
+                open.load(Ordering::SeqCst)
+                    .then_some(())
+                    .ok_or_else(|| "it is shut".to_string())
+            }))
+        };
+        let waiting = {
+            let (input, gate) = (input.clone(), gate(&open));
+            std::thread::spawn(move || input.write_if(b"second", false, SHORT * 20, gate))
+        };
+        let deadline = Instant::now() + SHORT * 20;
+        while lock(&input.0.shared.queue).jobs.is_empty() {
+            assert!(Instant::now() < deadline, "the second never got in line");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        open.store(false, Ordering::SeqCst);
+        pipe.give(1 << 20);
+        let refused = waiting.join().unwrap().expect_err("withheld");
+        assert!(refused.untouched);
+        assert_eq!(refused.error.to_string(), "it is shut");
+
+        // What comes behind it is not held up.
+        open.store(true, Ordering::SeqCst);
+        input
+            .write_if(b"third", false, SHORT, gate(&open))
+            .expect("let in");
+        assert_eq!(pipe.taken(), b"firstthird");
+        assert_eq!(lock(&input.0.shared.queue).pending, 0);
+    }
+
+    #[test]
+    fn input_that_went_in_in_part_is_not_untouched() {
+        let pipe = Pipe::new(CHUNK);
+        let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        let part = input
+            .write_if(&vec![b'x'; 3 * CHUNK], false, SHORT, None)
+            .expect_err("stalled");
+        assert!(!part.untouched, "{}", part.error);
+        // Behind the piece that still hangs, nothing of this one is written,
+        // also once there is room.
+        let none = input
+            .write_if(b"y", false, SHORT, None)
+            .expect_err("stalled");
+        assert!(none.untouched, "{}", none.error);
+        pipe.give(1 << 20);
+        assert!(input.settle(Duration::from_secs(5)));
+        assert!(!pipe.taken().contains(&b'y'));
+        input.close();
+        let late = input
+            .write_if(b"z", false, SHORT, None)
+            .expect_err("closed");
+        assert!(late.untouched, "{}", late.error);
     }
 
     #[test]

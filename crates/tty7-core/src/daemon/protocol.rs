@@ -57,6 +57,10 @@ pub const FEATURE_SIZE_LEASE: &str = "size-lease";
 /// Old daemons ignore the flag in the JSON body and answer `InputAck`; old
 /// hooks never set it, so they never receive the new reply variant.
 pub const FEATURE_AGENT_DECISIONS: &str = "agent-decisions";
+/// The daemon understands [`ClientMsg::SendInputToSession`]. A client must see
+/// this before sending one: an older daemon cannot decode the frame and drops
+/// the connection, and its [`ClientMsg::SendInput`] asks nothing.
+pub const FEATURE_INPUT_TO_SESSION: &str = "input-to-session";
 
 /// What a [`ClientMsg::Lease`] asks. The first two are an observer's, the last
 /// two the controller's; each side's are ignored from the other.
@@ -95,6 +99,7 @@ impl DaemonVersion {
             FEATURE_UPDATE_SERVER.to_string(),
             FEATURE_SIZE_LEASE.to_string(),
             FEATURE_AGENT_DECISIONS.to_string(),
+            FEATURE_INPUT_TO_SESSION.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -957,6 +962,16 @@ pub enum ClientMsg {
         pane_id: u64,
         bytes: Vec<u8>,
     },
+    /// [`Self::SendInput`], written only if the pane's agent is in the session
+    /// it calls `session` and does not wait for the user, as of the moment the
+    /// input goes in. Answered with [`DaemonMsg::InputWithheld`] when nothing of
+    /// it went in, for this reason or any other, and with `Error` when some of it
+    /// may have.
+    SendInputToSession {
+        pane_id: u64,
+        bytes: Vec<u8>,
+        session: String,
+    },
     /// An agent hook's report about the pane it runs in — the JSON body of
     /// the `tty7://cli-agent` OSC 777 sequence — handed straight to the
     /// daemon rather than written to the pane's tty, where the agent's own
@@ -1097,6 +1112,9 @@ pub enum DaemonMsg {
     InputAck {
         pane_id: u64,
     },
+    /// Nothing of a [`ClientMsg::SendInputToSession`] went in, and why. Sent in
+    /// answer to that alone, so to no client that cannot decode it.
+    InputWithheld(String),
     /// Answer to a decision-flagged [`ClientMsg::AgentEvent`]. Sent only to a
     /// hook bridge that asked for a decision (new protocol feature); old hooks
     /// still receive `InputAck` and fall through to their normal prompt.
@@ -1167,6 +1185,7 @@ mod kind {
     pub const HANDOFF: u8 = 56;
     pub const LEASE: u8 = 57;
     pub const AGENT_EVENT: u8 = 58;
+    pub const SEND_INPUT_TO_SESSION: u8 = 59;
 
     pub const SPAWNED: u8 = 1;
     pub const SNAPSHOT: u8 = 2;
@@ -1203,6 +1222,7 @@ mod kind {
     pub const CLIPBOARD_WRITE: u8 = 62;
     pub const LEASE_HOLDER: u8 = 63;
     pub const AGENT_DECISION: u8 = 64;
+    pub const INPUT_WITHHELD: u8 = 65;
 }
 
 fn fits_a_frame(len: usize) -> io::Result<()> {
@@ -1489,6 +1509,15 @@ impl ClientMsg {
             ClientMsg::SendInput { pane_id, bytes } => {
                 write_frame(w, kind::SEND_INPUT, &to_json(&(pane_id, bytes))?)
             }
+            ClientMsg::SendInputToSession {
+                pane_id,
+                bytes,
+                session,
+            } => write_frame(
+                w,
+                kind::SEND_INPUT_TO_SESSION,
+                &to_json(&(pane_id, bytes, session))?,
+            ),
             ClientMsg::AgentEvent {
                 pane_id,
                 pid,
@@ -1628,6 +1657,14 @@ impl ClientMsg {
                 let (pane_id, bytes) = from_json(&payload)?;
                 ClientMsg::SendInput { pane_id, bytes }
             }
+            kind::SEND_INPUT_TO_SESSION => {
+                let (pane_id, bytes, session) = from_json(&payload)?;
+                ClientMsg::SendInputToSession {
+                    pane_id,
+                    bytes,
+                    session,
+                }
+            }
             kind::AGENT_EVENT => {
                 let (pane_id, pid, event) = from_json(&payload)?;
                 ClientMsg::AgentEvent {
@@ -1750,6 +1787,7 @@ impl DaemonMsg {
             DaemonMsg::Exited { code } => (kind::EXITED, to_json(code)),
             DaemonMsg::PaneList(list) => (kind::PANE_LIST, Ok(list_json(list))),
             DaemonMsg::InputAck { pane_id } => (kind::INPUT_ACK, to_json(pane_id)),
+            DaemonMsg::InputWithheld(why) => (kind::INPUT_WITHHELD, to_json(why)),
             DaemonMsg::AgentDecision { decision } => (kind::AGENT_DECISION, to_json(decision)),
             DaemonMsg::RemoteContext(remote) => (kind::REMOTE_CONTEXT, to_json(remote)),
             DaemonMsg::Agent(agent) => (kind::AGENT, to_json(agent)),
@@ -1806,6 +1844,7 @@ impl DaemonMsg {
             kind::INPUT_ACK => DaemonMsg::InputAck {
                 pane_id: from_json(&payload)?,
             },
+            kind::INPUT_WITHHELD => DaemonMsg::InputWithheld(from_json(&payload)?),
             kind::AGENT_DECISION => DaemonMsg::AgentDecision {
                 decision: from_json(&payload)?,
             },
@@ -2010,6 +2049,11 @@ mod tests {
                 pane_id: 7,
                 bytes: Vec::new(),
             },
+            ClientMsg::SendInputToSession {
+                pane_id: 42,
+                bytes: vec![b'l', b's', b'\r', 0, 255],
+                session: "5d3a7c1e-\u{4e2d}".into(),
+            },
             ClientMsg::AgentEvent {
                 pane_id: 7,
                 pid: 4242,
@@ -2171,6 +2215,7 @@ mod tests {
                 },
             ]),
             DaemonMsg::InputAck { pane_id: 42 },
+            DaemonMsg::InputWithheld("pane 42: its agent is not in that session".into()),
             DaemonMsg::AgentDecision {
                 decision: Some(crate::core::agent_session::AgentSessionDecision::Allow),
             },
@@ -3251,6 +3296,7 @@ mod tests {
         let v = DaemonVersion::current();
         assert_eq!(v.protocol, 6);
         assert!(v.has_feature(FEATURE_AGENT_DECISIONS));
+        assert!(v.has_feature(FEATURE_INPUT_TO_SESSION));
         assert!(
             !v.has_feature(crate::daemon::control::feature::CONTROL),
             "the session daemon must not advertise a dialect it cannot serve"

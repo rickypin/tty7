@@ -31,6 +31,7 @@ mod subagent_wait;
 
 use asks::{AgentAsks, Request};
 use cwd_check::CwdCheck;
+pub use input::NotWritten;
 use input::PaneInput;
 #[cfg(unix)]
 pub(crate) use rest::ReaderHold;
@@ -3559,6 +3560,22 @@ impl DaemonPane {
         self.input.write(bytes, interrupt, input::STALL)
     }
 
+    /// [`Self::write_input`], but only if the pane's agent is in `session`, is
+    /// what has the terminal, and does not wait for the user. That is looked at
+    /// when the turn of this input has come, right before it is written, and
+    /// for empty input too.
+    pub fn write_input_to_session(&self, bytes: &[u8], session: &str) -> Result<(), NotWritten> {
+        let interrupt = self.is_interrupt(bytes).map_err(|error| NotWritten {
+            error,
+            untouched: true,
+        })?;
+        let (state, session) = (self.state.clone(), session.to_string());
+        let master = self.pty().map(|pty| pty.master.clone());
+        let gate = move || is_for_session(&state, master.as_deref(), &session);
+        self.input
+            .write_if(bytes, interrupt, input::STALL, Some(Box::new(gate)))
+    }
+
     /// Queue `bytes` for the pane's input and return without waiting, for the
     /// controller's keystrokes: its connection goes on reading resizes and
     /// kills while a paste goes in. An error is input refused outright, as
@@ -4535,6 +4552,48 @@ fn output_ready(master: &(dyn MasterPty + Send)) -> Box<dyn Fn() + Send> {
 #[cfg(not(unix))]
 fn output_ready(_master: &(dyn MasterPty + Send)) -> Box<dyn Fn() + Send> {
     Box::new(|| {})
+}
+
+/// Whether input meant for the agent of `session`, and for nothing that it
+/// asks, is to go into the pane now. An error says why not.
+fn is_for_session(
+    state: &Mutex<PaneState>,
+    master: Option<&Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    session: &str,
+) -> Result<(), String> {
+    use crate::core::cli_agent::AgentStatus;
+    // Not held while the processes are looked at. A report that comes in the
+    // meantime names its session below.
+    let broken = || "a panic left it broken".to_string();
+    let reporter = state.lock().map_err(|_| broken())?.agent_process;
+    // The state says what was in front when the pane last printed. An agent that
+    // has ended or was stopped since is still in it, and the shell would run the
+    // input.
+    let front = master.and_then(foreground_agent);
+    // One that was started in its place has not said its session yet.
+    let replaced = front
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|front| reporter.is_some_and(|reporter| !is_part_of(reporter, front.pid)));
+    let st = state.lock().map_err(|_| broken())?;
+    if !st.alive {
+        return Err("it is not running".to_string());
+    }
+    let Some(agent) = &st.agent_session else {
+        return Err("no agent in it has said which session it is in".to_string());
+    };
+    if agent.session_id.as_deref() != Some(session) {
+        return Err("its agent is not in that session".to_string());
+    }
+    if replaced
+        || front.is_some_and(|front| front.is_none_or(|front| Some(front.agent) != st.agent))
+    {
+        return Err("its agent has ended, or is not in the foreground".to_string());
+    }
+    if agent.status == AgentStatus::Waiting {
+        return Err("its agent waits for an answer from the user".to_string());
+    }
+    Ok(())
 }
 
 /// Everything a client needs to rebuild the pane's screen and status, in the
@@ -5630,6 +5689,18 @@ fn front_of_agent(
     .then_some(front)
 }
 
+/// Whether `pid` is the program in front, which `leader` leads, or was started by
+/// it. Not one that is gone.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_part_of(pid: u32, leader: u32) -> bool {
+    crate::daemon::procinfo::is_in_group(pid, leader)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn is_part_of(_pid: u32, _leader: u32) -> bool {
+    true
+}
+
 /// Without process groups there is no telling: the first agent to report is the
 /// pane's own (see [`crate::core::agent_hook_route::route_hook`]).
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -6555,6 +6626,147 @@ mod tests {
             .unwrap();
         let sessions = crate::daemon::agent_sessions::AgentSessionRegistry::new(store.clone(), 60);
         (dir, store, sessions)
+    }
+
+    /// A pane in which `script` runs under bash, once an agent that calls itself
+    /// Claude has the terminal, with `session` as what it last reported.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn pane_of_claude(id: u64, script: &str, session: &str) -> Arc<DaemonPane> {
+        use crate::core::cli_agent::CLIAgent;
+        let pane = DaemonPane::spawn(
+            id,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "bash".into(),
+                args: vec!["-c".into(), script.into()],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while front_of(&pane).is_none_or(|front| front.agent != CLIAgent::Claude) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never came up"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pane.run_agent_for_test(CLIAgent::Claude, session);
+        pane
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn front_of(pane: &DaemonPane) -> Option<ForegroundAgentProbe> {
+        foreground_agent(&pane.pty().expect("a pty").master).flatten()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn withheld(pane: &DaemonPane, bytes: &[u8], session: &str) -> String {
+        let why = pane
+            .write_input_to_session(bytes, session)
+            .expect_err("nothing goes in");
+        assert!(why.untouched, "{why:?}");
+        why.error.to_string()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_goes_to_its_agent_and_to_no_question_of_it() {
+        use crate::core::cli_agent::AgentStatus;
+        let pane = pane_of_claude(91_120, "exec -a claude cat", "one");
+        let status = |status| {
+            let mut st = pane.state.lock().unwrap();
+            st.agent_session.as_mut().expect("its session").status = status;
+        };
+        let front = front_of(&pane).expect("in front").pid;
+        // Who has reported is known only if a hook did.
+        for reporter in [None, Some(front)] {
+            pane.state.lock().unwrap().agent_process = reporter;
+            for at in [AgentStatus::Idle, AgentStatus::Working, AgentStatus::Done] {
+                status(at);
+                let sent = pane.write_input_to_session(b"text\n", "one");
+                assert!(sent.is_ok(), "{at:?}, reported by {reporter:?}: {sent:?}");
+            }
+        }
+
+        assert!(withheld(&pane, b"text\n", "two").contains("not in that session"));
+        assert!(withheld(&pane, b"", "two").contains("not in that session"));
+        status(AgentStatus::Waiting);
+        assert!(withheld(&pane, b"text\n", "one").contains("waits for an answer"));
+        assert!(withheld(&pane, b"\r", "one").contains("waits for an answer"));
+        status(AgentStatus::Done);
+
+        pane.state.lock().unwrap().agent_session = Some(Default::default());
+        assert!(withheld(&pane, b"text\n", "one").contains("not in that session"));
+        pane.state.lock().unwrap().agent_session = None;
+        assert!(withheld(&pane, b"text\n", "one").contains("no agent"));
+        pane.kill();
+        assert!(!withheld(&pane, b"text\n", "one").is_empty());
+    }
+
+    /// The pane's state still has the agent then: nothing was printed since.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_does_not_go_to_the_shell_its_agent_was_started_from() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let end = dir.path().join("end");
+        let script = format!(
+            "set -m; (exec -a claude bash -c 'until [ -e {0} ]; do sleep 0.05; done'); exec cat",
+            end.display()
+        );
+        let pane = pane_of_claude(91_121, &script, "one");
+        pane.write_input_to_session(b"text", "one")
+            .expect("its agent runs");
+        std::fs::write(&end, "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while front_of(&pane).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never ended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            pane.state.lock().unwrap().agent_session.is_some(),
+            "PRECONDITION: the pane has seen that the agent ended"
+        );
+        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        pane.kill();
+    }
+
+    /// An agent that was started where the last one ended reports its session
+    /// only after a while, and until then the pane has the one before.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_does_not_go_to_the_agent_that_came_after_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let started = dir.path().join("started");
+        let script = format!(
+            "exec -a claude bash -c 'sleep 600 & echo $! > {0}.new; mv {0}.new {0}; wait'",
+            started.display()
+        );
+        let pane = pane_of_claude(91_122, &script, "one");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "nothing was started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reported_by = |pid: u32| pane.state.lock().unwrap().agent_process = Some(pid);
+
+        reported_by(std::process::id());
+        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        // One that a script started, and waits for, is what the user talks to.
+        let child = std::fs::read_to_string(&started).unwrap();
+        reported_by(child.trim().parse().expect("a pid"));
+        pane.write_input_to_session(b"text\n", "one")
+            .expect("the one that reported still runs");
+        pane.kill();
     }
 
     #[test]

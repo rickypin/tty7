@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::daemon::protocol::{
-    ClientMsg, DaemonMsg, DaemonVersion, LeaseRequest, PaneInfo, PaneProcs, ShellSpec, WinSize,
-    is_error_kind, peek_frame_kind, take_frame,
+    ClientMsg, DaemonMsg, DaemonVersion, FEATURE_INPUT_TO_SESSION, LeaseRequest, PaneInfo,
+    PaneProcs, ShellSpec, WinSize, is_error_kind, peek_frame_kind, take_frame,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -39,6 +39,9 @@ pub enum InputSent {
     Taken,
     /// The daemon would not have it, for the reason it gives.
     Refused(String),
+    /// Nothing of it went in, for the reason given. Said only of input to a
+    /// session ([`PaneClient::input_to_session`]).
+    Withheld(String),
     /// No answer came, so the pane may have got it.
     Unanswered(io::Error),
 }
@@ -173,7 +176,9 @@ impl PaneClient {
     pub fn send_input(&self, pane_id: u64, bytes: &[u8]) -> io::Result<()> {
         match self.input(pane_id, bytes)? {
             InputSent::Taken => Ok(()),
-            InputSent::Refused(message) => Err(io::Error::other(message)),
+            InputSent::Refused(message) | InputSent::Withheld(message) => {
+                Err(io::Error::other(message))
+            }
             InputSent::Unanswered(e) => Err(e),
         }
     }
@@ -183,16 +188,41 @@ impl PaneClient {
     /// message that went out in part is none, and the daemon acts on nothing
     /// of it.
     pub fn input(&self, pane_id: u64, bytes: &[u8]) -> io::Result<InputSent> {
-        let mut stream = self.open()?;
-        ClientMsg::SendInput {
+        self.send_as(ClientMsg::SendInput {
             pane_id,
             bytes: bytes.to_vec(),
+        })
+    }
+
+    /// [`Self::input`], written only if the pane's agent is in the session that
+    /// it calls `session` and does not wait for the user, as of the moment it
+    /// goes in.
+    pub fn input_to_session(
+        &self,
+        pane_id: u64,
+        bytes: &[u8],
+        session: &str,
+    ) -> io::Result<InputSent> {
+        if !self.version()?.has_feature(FEATURE_INPUT_TO_SESSION) {
+            return Ok(InputSent::Withheld(
+                "the server is too old to look at the session before it types".into(),
+            ));
         }
-        .encode(&mut stream)?;
+        self.send_as(ClientMsg::SendInputToSession {
+            pane_id,
+            bytes: bytes.to_vec(),
+            session: session.to_string(),
+        })
+    }
+
+    fn send_as(&self, msg: ClientMsg) -> io::Result<InputSent> {
+        let mut stream = self.open()?;
+        msg.encode(&mut stream)?;
         Ok(match DaemonMsg::read(&mut stream) {
             Ok(DaemonMsg::InputAck { .. }) => InputSent::Taken,
             Ok(DaemonMsg::Error(message)) => InputSent::Refused(message),
-            Ok(other) => InputSent::Unanswered(unexpected_reply("SendInput", &other)),
+            Ok(DaemonMsg::InputWithheld(why)) => InputSent::Withheld(why),
+            Ok(other) => InputSent::Unanswered(unexpected_reply("input", &other)),
             Err(e) => InputSent::Unanswered(e),
         })
     }
