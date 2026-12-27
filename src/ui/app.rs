@@ -1124,6 +1124,7 @@ pub struct Tty7App {
     pub(crate) loopback_panel: LoopbackForwardPanelState,
     pub(crate) sftp_panel: crate::ui::sftp::SftpPanelState,
     pub(crate) right_panel: crate::ui::right_panel::RightPanelState,
+    pub(crate) side_panels: crate::ui::side_panels::SidePanels,
     pub(crate) scm: crate::ui::scm::ScmPanelState,
     pub(crate) github: crate::ui::github::GitHubPanelState,
     pub(crate) diff_probes_inflight:
@@ -1965,6 +1966,7 @@ impl Tty7App {
             editor,
             sidebar_width: Rc::new(Cell::new(sidebar_width)),
             sidebar_dragging: Rc::new(Cell::new(false)),
+            side_panels: crate::ui::side_panels::SidePanels::new(cx),
             sidebar_chrome_hover: Rc::new(Cell::new(false)),
             strip_chrome_hover: Rc::new(Cell::new(false)),
             settings_row_width: Cell::new(f32::MAX),
@@ -6454,6 +6456,21 @@ impl Tty7App {
         );
     }
 
+    /// Whether the side panels can stay as the last frame drew them: nothing
+    /// but panes asked for this one. Called once per frame, since what the
+    /// panes asked for is taken from them here. Not during a drag, which the
+    /// sidebar has to follow frame by frame.
+    fn keep_side_panels(&mut self, cx: &mut Context<Self>) -> bool {
+        let panes: Vec<PaneSlot> = self.tabs.iter().flat_map(|tab| tab.pane.leaves()).collect();
+        let by_a_pane = panes
+            .iter()
+            .filter_map(|slot| Some(slot.terminal()?.read(cx).take_own_repaint()))
+            .fold(false, |any, own| any | own);
+        let watched = self.side_panels.watch(&panes, cx);
+        let read_aloud = self.side_panels.take_read_aloud();
+        by_a_pane && watched && !read_aloud && !cx.has_active_drag()
+    }
+
     /// Stamps whichever tab is active right now. Called once per frame rather
     /// than from the ten places that assign `self.active` — it is idempotent,
     /// so the stamp only advances on the first frame after a switch.
@@ -10819,6 +10836,7 @@ impl Render for Tty7App {
         // two spellings of "is the rail up" is one more than the layout can
         // afford to have disagree.
         let rail = self.sidebar_open(cx);
+        let keep_panels = self.keep_side_panels(cx);
         // A hover flag is only written by its sheet, and only on a change of
         // state it saw. A sheet that is not in the tree sees none: the rail
         // hidden by its own tile with the pointer on it, or the switch turned
@@ -10840,7 +10858,10 @@ impl Render for Tty7App {
         let tab_landing = self.tab_landing(window, cx);
         let detach_caret = self.detach_caret(window, cx);
         let strip = self.tab_strip(!vertical, window, cx);
-        let sidebar = rail.then(|| self.tab_sidebar(window, cx));
+        let sidebar = rail.then(|| {
+            let width = self.sidebar_px(window, cx);
+            crate::ui::side_panels::side_panel(&self.side_panels.sidebar, width, keep_panels)
+        });
         let ssh_status = self
             .tabs
             .get(self.active)
@@ -11013,7 +11034,10 @@ impl Render for Tty7App {
             .as_ref()
             .map_or(0., |_| document_dock_px.unwrap_or_default());
 
-        let right_panel = self.render_right_panel(window, cx);
+        let right_panel_px = self.settle_right_panel(window, cx);
+        let right_panel = right_panel_px.map(|width| {
+            crate::ui::side_panels::side_panel(&self.side_panels.right, width, keep_panels)
+        });
         // A docked document takes the same fork the right panel does: on
         // Windows and Linux the window controls live at the right end of the
         // title bar, so the bar has to span the workspace rather than sit
@@ -11030,11 +11054,7 @@ impl Render for Tty7App {
         } else {
             (overlays, Vec::new())
         };
-        let panel_px = if right_panel.is_some() {
-            self.right_panel_px(window, cx)
-        } else {
-            0.
-        };
+        let panel_px = right_panel_px.unwrap_or(0.);
         let terminal_column = div()
             .flex_1()
             .min_w_0()
@@ -11647,6 +11667,7 @@ impl Render for Tty7App {
                 .on_action(cx.listener(|_, _: &OpenDiscord, _window, cx| cx.open_url(DISCORD_URL)))
                 .on_action(cx.listener(|_, _: &ReportIssue, _window, cx| cx.open_url(ISSUES_URL)))
                 .children(bg_image)
+                .child(self.side_panels.reader_probe())
                 .child(main_layout)
                 // Window-level because the strip lives in the title bar and the
                 // sidebar down the side: the caret between two tabs is in

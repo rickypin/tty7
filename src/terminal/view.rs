@@ -240,6 +240,9 @@ pub(crate) fn stated_title(title: &str) -> Option<&str> {
     }
 }
 
+/// See [`TerminalView::grid_paint`].
+struct GridPaint;
+
 pub struct ShellParts {
     terminal: RemoteTerminal,
     pub(crate) pane_id: u64,
@@ -395,6 +398,14 @@ pub struct TerminalView {
     displayed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     last_output_paint: Option<std::time::Instant>,
     output_paint_pending: bool,
+    /// Notified in this view's place for a frame that only output asked for.
+    /// Read as the view is drawn, so the window it is in draws again, but
+    /// whoever observes the view is not told of a change.
+    grid_paint: gpui::Entity<GridPaint>,
+    /// Drew output since the view last notified by itself.
+    output_unannounced: bool,
+    /// See [`Self::take_own_repaint`].
+    own_repaint: std::cell::Cell<bool>,
     pub font: Font,
     pub font_bold: Option<Font>,
     pub font_italic: Option<Font>,
@@ -2111,14 +2122,14 @@ impl TerminalView {
                     // so no flag a callback maintains can be trusted to say
                     // which pane the reader is on. The window's handle is
                     // authoritative here, just as it is in the paint path.
+                    let mut repaint = view.output_unannounced;
                     if view.focus_handle.is_focused(window) {
-                        if cx.global::<Config>().cursor_blink {
-                            view.cursor_visible = !view.cursor_visible;
-                            cx.notify();
-                        } else if !view.cursor_visible {
-                            view.cursor_visible = true;
-                            cx.notify();
-                        }
+                        let visible = !cx.global::<Config>().cursor_blink || !view.cursor_visible;
+                        repaint |= visible != view.cursor_visible;
+                        view.cursor_visible = visible;
+                    }
+                    if repaint {
+                        view.repaint(cx);
                     }
                 })
                 .is_err()
@@ -2189,6 +2200,9 @@ impl TerminalView {
             displayed,
             last_output_paint: None,
             output_paint_pending: false,
+            grid_paint: cx.new(|_| GridPaint),
+            output_unannounced: false,
+            own_repaint: std::cell::Cell::new(false),
             font,
             font_bold,
             font_italic,
@@ -3000,8 +3014,7 @@ impl TerminalView {
             .last_output_paint
             .map_or(FRAME, |last| now.duration_since(last));
         if elapsed >= FRAME {
-            self.last_output_paint = Some(now);
-            cx.notify();
+            self.paint_output(cx);
             return;
         }
 
@@ -3013,12 +3026,54 @@ impl TerminalView {
             let _ = this.update(cx, |view, cx| {
                 view.output_paint_pending = false;
                 if view.is_displayed() {
-                    view.last_output_paint = Some(cx.background_executor().now());
-                    cx.notify();
+                    view.paint_output(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Draw what the program printed. The window's side panels show nothing of
+    /// it, and are not built again for it (see [`crate::ui::side_panels`]).
+    /// They do show where the shell is, which agent runs and more that the
+    /// daemon says with the output, and what else they show can change at the
+    /// same moment, so this is announced like any other change where the daemon
+    /// said something, and in any case by the next blink of the cursor.
+    fn paint_output(&mut self, cx: &mut Context<Self>) {
+        self.last_output_paint = Some(cx.background_executor().now());
+        if self.terminal.take_news() {
+            self.repaint(cx);
+            return;
+        }
+        self.output_unannounced = true;
+        self.own_repaint.set(true);
+        self.grid_paint.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Notify for something that this view changed about itself alone.
+    fn repaint(&mut self, cx: &mut Context<Self>) {
+        self.output_unannounced = false;
+        self.own_repaint.set(true);
+        cx.notify();
+    }
+
+    /// The reader thread has put output into the grid, for a test of the window
+    /// around the pane.
+    #[cfg(test)]
+    pub(crate) fn woken(&mut self, cx: &mut Context<Self>) {
+        self.handle_event(AlacEvent::Wakeup, cx);
+    }
+
+    /// The reader thread is done with a frame that says the shell is in `cwd`.
+    #[cfg(test)]
+    pub(crate) fn news_of(&self, cwd: &std::path::Path) -> bool {
+        self.cwd().as_deref() == Some(cwd) && self.terminal.has_news()
+    }
+
+    /// Whether this pane asked for the frame being drawn by [`Self::paint_output`]
+    /// or [`Self::repaint`], so that the window knows what it is for.
+    pub(crate) fn take_own_repaint(&self) -> bool {
+        self.own_repaint.take()
     }
 
     fn handle_event(&mut self, ev: AlacEvent, cx: &mut Context<Self>) {
@@ -9161,6 +9216,8 @@ impl Drop for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // See the field: reading it is what makes the window draw for it.
+        self.grid_paint.read(cx);
         self.sync_frame_facts(cx);
         self.sync_typeahead_owner();
         self.sync_scrollbar();
@@ -22822,9 +22879,14 @@ mod prompt_handover_tests {
         assert!(crate::ui::host_ops::all_done());
         cx.run_until_parked();
         let repaints = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = repaints.clone();
-        cx.update(|cx| cx.observe(view, move |_, _| counted.set(counted.get() + 1)))
-            .detach();
+        let grid = view.read_with(cx, |v, _| v.grid_paint.clone());
+        let (counted, of_the_grid) = (repaints.clone(), repaints.clone());
+        cx.update(|cx| {
+            cx.observe(view, move |_, _| counted.set(counted.get() + 1))
+                .detach();
+            cx.observe(&grid, move |_, _| of_the_grid.set(of_the_grid.get() + 1))
+                .detach();
+        });
         repaints
     }
 

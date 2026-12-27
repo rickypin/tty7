@@ -680,11 +680,14 @@ impl Tty7App {
         cx.notify();
     }
 
-    pub(crate) fn render_right_panel(
+    /// How wide the right panel is drawn this frame, `None` while it is closed.
+    /// The remote file browser is closed here once the panel is, or once the
+    /// pane it browses is no longer the one in front.
+    pub(crate) fn settle_right_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<f32> {
         let panel_open = self.right_panel_open(cx);
         if self.sftp_panel.open_pane.is_some()
             && (!panel_open
@@ -697,6 +700,16 @@ impl Tty7App {
             self.sftp_panel.panel_was_closed = true;
             return None;
         }
+        Some(self.right_panel_px(window, cx))
+    }
+
+    /// What the right panel shows. Not built for every frame of the window, see
+    /// [`crate::ui::side_panels`]: what has to happen in each belongs above.
+    pub(crate) fn render_right_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let width = self.right_panel_px(window, cx);
         let tab = self.right_panel_tab;
 
@@ -708,31 +721,25 @@ impl Tty7App {
         };
         let (backing, handle) = self.right_panel_resize(window, cx);
 
-        Some(
-            v_flex()
-                .id("right-panel")
-                .relative()
-                .flex_none()
-                .w(px(width))
-                .h_full()
-                .child(backing)
-                .bg(crate::ui::theme::workspace_surface_color(cx))
-                .border_l(crate::ui::theme::hairline(window))
-                .border_color(cx.theme().sidebar_border)
-                .children(cfg!(target_os = "macos").then(|| {
-                    let row = h_flex()
-                        .id("right-panel-titlebar-drag")
-                        .flex_none()
-                        // Match TitleBar's content height, including its invisible
-                        // bottom border. Otherwise this row centres the toggle
-                        // half a point below its position in the closed panel.
-                        .title_strip_row(px(TITLE_BAR_BORDER), cx.theme().transparent);
-                    crate::ui::app::window_move_gesture(
-                        row,
-                        "right-panel-titlebar-drag",
-                        window,
-                        cx,
-                    )
+        v_flex()
+            .id("right-panel")
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .child(backing)
+            .bg(crate::ui::theme::workspace_surface_color(cx))
+            .border_l(crate::ui::theme::hairline(window))
+            .border_color(cx.theme().sidebar_border)
+            .children(cfg!(target_os = "macos").then(|| {
+                let row = h_flex()
+                    .id("right-panel-titlebar-drag")
+                    .flex_none()
+                    // Match TitleBar's content height, including its invisible
+                    // bottom border. Otherwise this row centres the toggle
+                    // half a point below its position in the closed panel.
+                    .title_strip_row(px(TITLE_BAR_BORDER), cx.theme().transparent);
+                crate::ui::app::window_move_gesture(row, "right-panel-titlebar-drag", window, cx)
                     .on_double_click(|_, window, _| window.titlebar_double_click())
                     .items_center()
                     .pl(px(TAB_ROW_LEAD))
@@ -743,23 +750,22 @@ impl Tty7App {
                     // when it moves into this row, so opening the panel does
                     // not shift the glyph or change its hover target.
                     .child(self.window_chrome(cx))
-                }))
-                // Only the Files and Search tabs step down 8px. Their first row
-                // is a filled search well whose top edge is the first thing you
-                // see, so it wants air under the tab row. Info and Source Control open on
-                // bare text centred in a 28px row, which already sits ~7px
-                // under the row's top; adding 8 more put their first line a
-                // visible step lower than the Files well beside them.
-                .children(
-                    (cfg!(target_os = "macos")
-                        && matches!(tab, RightPanelTab::Files | RightPanelTab::Search))
-                    .then(|| div().flex_none().h(px(8.))),
-                )
-                .child(body)
-                .children(self.sftp_transfers_footer(cx))
-                .child(handle)
-                .into_any_element(),
-        )
+            }))
+            // Only the Files and Search tabs step down 8px. Their first row
+            // is a filled search well whose top edge is the first thing you
+            // see, so it wants air under the tab row. Info and Source Control open on
+            // bare text centred in a 28px row, which already sits ~7px
+            // under the row's top; adding 8 more put their first line a
+            // visible step lower than the Files well beside them.
+            .children(
+                (cfg!(target_os = "macos")
+                    && matches!(tab, RightPanelTab::Files | RightPanelTab::Search))
+                .then(|| div().flex_none().h(px(8.))),
+            )
+            .child(body)
+            .children(self.sftp_transfers_footer(cx))
+            .child(handle)
+            .into_any_element()
     }
 
     fn right_panel_resize(
