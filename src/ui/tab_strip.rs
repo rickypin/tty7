@@ -2705,7 +2705,7 @@ impl Tty7App {
             // The chord as text, not caps: a cap's fill is this box's own
             // grey, so on it a cap is only a gap between two letters.
             let chord = crate::ui::keymap::effective_key("TogglePalette", cx)
-                .map(|spec| crate::ui::keymap::key_tokens(&spec).join(""));
+                .map(|spec| crate::ui::keymap::key_text(&spec));
             // Two equal springs either side keep the box centred; each stops
             // at the band's `clear`, and past that it is the box that gives.
             let spring = || div().flex_1().min_w(px(band.clear));
