@@ -3522,7 +3522,7 @@ impl DaemonPane {
         {
             apply_foreground_probe(&mut st, front);
         }
-        apply_agent_signals(&mut st, vec![event], hook, reporter, None);
+        apply_agent_signals(&mut st, vec![event], hook, reporter, None, None);
         let after = observed_facts(&st);
         drop(st);
         if !self.shutting_down.load(Ordering::SeqCst) && facts_changed(&before, &after) {
@@ -4604,6 +4604,9 @@ fn is_for_session(
     if st.session_of.over {
         return Err("that session has ended".to_string());
     }
+    if st.session_of != of {
+        return Err("another agent has just taken that session up".to_string());
+    }
     if front.is_some_and(|front| front.is_none_or(|front| Some(front.agent) != st.agent)) {
         return Err("the agent of that session has ended, or is not in the foreground".to_string());
     }
@@ -4618,13 +4621,40 @@ fn is_for_session(
 /// agent that was started where the last one ended is not seen as something else.
 /// So this changes in the same hold of the state's lock as the id, and only with
 /// it, and input to a session goes by the two together.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SessionOf {
     /// The process that reported it, if that is known to be the pane's agent, or
     /// else the one that led the group in front then. `None` if neither is known.
     pub pid: Option<u32>,
     /// It was reported to have ended.
     pub over: bool,
+}
+
+impl SessionOf {
+    /// A report of `kind` named the session, the `same` as before or another one.
+    /// `reporter` is the process it is known to be from, and `front` what was in
+    /// front then.
+    fn reported(
+        &mut self,
+        kind: crate::core::cli_agent::AgentEventKind,
+        same: bool,
+        reporter: Option<u32>,
+        front: Option<u32>,
+    ) {
+        use crate::core::cli_agent::AgentEventKind;
+        // Without a process it can be a late one, of an agent that has ended, and
+        // what is in front by now is another.
+        let kept = self.pid.filter(|_| same);
+        let pid = reporter.or(kept).or(front);
+        // So can one that comes after the end, unless it is of a new beginning.
+        let begins = matches!(
+            kind,
+            AgentEventKind::SessionStart | AgentEventKind::PromptSubmit
+        );
+        self.over &= same && pid == self.pid && !begins;
+        self.pid = pid;
+    }
 }
 
 /// Everything a client needs to rebuild the pane's screen and status, in the
@@ -5041,6 +5071,7 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
         st,
         signals.agent_events,
         None,
+        None,
         signals.front,
         signals.notification,
     );
@@ -5151,13 +5182,15 @@ fn expire_stale_agent(st: &mut PaneState, now: std::time::Instant) {
 }
 
 /// `hook` is all of the one report that `events` then holds, when it did not come
-/// through the terminal, which gets less of it. `reporter` is the process they are
-/// from, as far as it was looked up and is the agent in front of the pane.
+/// through the terminal, which gets less of it. `reporter` is the process they say
+/// they are from, if it is the agent in front of the pane, and `front` whatever agent
+/// was found there when they came.
 fn apply_agent_signals(
     st: &mut PaneState,
     events: Vec<crate::core::cli_agent::AgentEvent>,
     hook: Option<&crate::core::agent_hook_route::HookPayload>,
     reporter: Option<u32>,
+    front: Option<u32>,
     notification: Option<String>,
 ) {
     use crate::core::cli_agent::{AgentEventKind, AgentSessionState, AgentStatus};
@@ -5225,6 +5258,7 @@ fn apply_agent_signals(
             .agent_session
             .get_or_insert_with(AgentSessionState::default);
         let was = sess.status;
+        let known = sess.session_id.clone();
         // A turn the user ended is nothing to announce, whoever says that it
         // is over. When the agent does, a call that ends after that is a late
         // report, and not a sign that the turn goes on.
@@ -5235,10 +5269,9 @@ fn apply_agent_signals(
         let asks = (sess.message.clone(), sess.prompt.clone());
         sess.apply_event(event);
         if event.session_id.is_some() {
-            st.session_of = SessionOf {
-                pid: reporter.or(st.agent_pid),
-                over: false,
-            };
+            let same = event.session_id == known;
+            st.session_of
+                .reported(event.kind, same, reporter, front.or(st.agent_pid));
         }
         st.session_of.over |= matches!(
             event.kind,
@@ -5804,7 +5837,7 @@ struct SniffSignals {
     agent_events: Vec<crate::core::cli_agent::AgentEvent>,
     notification: Option<String>,
     /// The agent that led the group in front after this read, if that was looked
-    /// up for it: whom `agent_events` are from.
+    /// up for it: whom `agent_events` are from, as far as can be told.
     front: Option<u32>,
     /// What the user calls their agents, to read `shell` by. From the config
     /// file, so it is looked up before the pane's state is locked.
@@ -6740,7 +6773,8 @@ mod tests {
         foreground_agent(&pane.pty().expect("a pty").master).flatten()
     }
 
-    /// Has the agent `pid` report `event` through its hook.
+    /// A hook of the agent `pid` reports `event`. The hook runs on when its agent
+    /// has ended.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn claude_reports(pane: &DaemonPane, pid: u32, event: &str, session: Option<&str>) {
         let mut body = serde_json::json!({
@@ -6749,17 +6783,21 @@ mod tests {
         if let Some(session) = session {
             body["session_id"] = session.into();
         }
-        pane.report_agent_event_routed(pid, &body.to_string(), None)
+        let hook = pane.pty().and_then(|pty| pty.shell_pid).expect("a shell");
+        pane.report_agent_event_routed(hook, &body.to_string(), None)
             .expect("the report is taken");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn withheld(pane: &DaemonPane, bytes: &[u8], session: &str) -> String {
+    #[track_caller]
+    fn withheld(pane: &DaemonPane, bytes: &[u8], session: &str, because: &str) {
         let why = pane
             .write_input_to_session(bytes, session)
             .expect_err("nothing goes in");
-        assert!(why.untouched, "{why:?}");
-        why.error.to_string()
+        assert!(
+            why.untouched && why.error.to_string().contains(because),
+            "{why:?}"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -6767,28 +6805,31 @@ mod tests {
     fn input_to_a_session_goes_to_its_agent_and_to_no_question_of_it() {
         let pane = pane_of_claude(91_120, "exec -a claude cat");
         let agent = claude_in_front(&pane, None);
-        assert!(withheld(&pane, b"text\n", "one").contains("no agent"));
+        withheld(&pane, b"text\n", "one", "no agent");
         claude_reports(&pane, agent, "session-start", None);
-        assert!(withheld(&pane, b"text\n", "one").contains("not in that session"));
+        withheld(&pane, b"text\n", "one", "not in that session");
 
         for event in ["session-start", "prompt-submit", "stop"] {
             claude_reports(&pane, agent, event, Some("one"));
             let sent = pane.write_input_to_session(b"text\n", "one");
             assert!(sent.is_ok(), "after {event}: {sent:?}");
-            assert!(withheld(&pane, b"text\n", "two").contains("not in that session"));
-            assert!(withheld(&pane, b"", "two").contains("not in that session"));
+            withheld(&pane, b"text\n", "two", "not in that session");
+            withheld(&pane, b"", "two", "not in that session");
         }
         claude_reports(&pane, agent, "permission-request", Some("one"));
-        assert!(withheld(&pane, b"text\n", "one").contains("waits for an answer"));
-        assert!(withheld(&pane, b"\r", "one").contains("waits for an answer"));
+        withheld(&pane, b"text\n", "one", "waits for an answer");
+        withheld(&pane, b"\r", "one", "waits for an answer");
 
         claude_reports(&pane, agent, "session-end", Some("one"));
-        assert!(withheld(&pane, b"text\n", "one").contains("that session has ended"));
+        withheld(&pane, b"text\n", "one", "that session has ended");
+        // A report from before the end that was overtaken by it.
+        claude_reports(&pane, agent, "stop", Some("one"));
+        withheld(&pane, b"text\n", "one", "that session has ended");
         claude_reports(&pane, agent, "session-start", Some("one"));
         pane.write_input_to_session(b"text\n", "one")
             .expect("it was taken up again");
         pane.kill();
-        assert!(!withheld(&pane, b"text\n", "one").is_empty());
+        withheld(&pane, b"text\n", "one", "");
     }
 
     /// The pane's state still has the agent then: nothing was printed since.
@@ -6818,7 +6859,7 @@ mod tests {
             pane.state.lock().unwrap().agent_session.is_some(),
             "PRECONDITION: the pane has seen that the agent ended"
         );
-        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        withheld(&pane, b"text\n", "one", "has ended");
         pane.kill();
     }
 
@@ -6831,7 +6872,7 @@ mod tests {
         let end = dir.path().join("end");
         let script = format!(
             "set -m; (exec -a claude bash -c 'until [ -e {0} ]; do sleep 0.05; done'); \
-             (exec -a claude cat)",
+             (exec -a claude bash -c 'echo hi; cat; :')",
             end.display()
         );
         let pane = pane_of_claude(91_122, &script);
@@ -6839,13 +6880,25 @@ mod tests {
         claude_reports(&pane, first, "stop", Some("one"));
         std::fs::write(&end, "").unwrap();
         let second = claude_in_front(&pane, Some(first));
-        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        withheld(&pane, b"text\n", "one", "has ended");
         // It says something, but not which session it is in.
         claude_reports(&pane, second, "stop", None);
-        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        withheld(&pane, b"text\n", "one", "has ended");
+        // And a report of the first one comes only now that the pane has seen the
+        // second.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while pane.state.lock().unwrap().agent_pid != Some(second) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pane never saw the second one"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        claude_reports(&pane, first, "stop", Some("one"));
+        withheld(&pane, b"text\n", "one", "has ended");
 
         claude_reports(&pane, second, "stop", Some("two"));
-        assert!(withheld(&pane, b"text\n", "one").contains("not in that session"));
+        withheld(&pane, b"text\n", "one", "not in that session");
         pane.write_input_to_session(b"text\n", "two")
             .expect("it has said so");
         pane.kill();
@@ -6884,7 +6937,7 @@ mod tests {
             .expect("the agent in front");
         std::fs::write(&end, "").unwrap();
         claude_in_front(&pane, Some(first));
-        assert!(withheld(&pane, b"text\n", "one").contains("has ended"));
+        withheld(&pane, b"text\n", "one", "has ended");
         pane.kill();
     }
 
@@ -6896,7 +6949,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let started = dir.path().join("started");
         let script = format!(
-            "exec -a claude bash -c 'sleep 600 & echo $! > {0}.new; mv {0}.new {0}; wait'",
+            "exec -a claude bash -c 'exec 3<&0; sleep 600 <&3 & \
+             echo $! > {0}.new; mv {0}.new {0}; wait'",
             started.display()
         );
         let pane = pane_of_claude(91_124, &script);
@@ -6909,10 +6963,46 @@ mod tests {
         let child = child.trim().parse().expect("a pid");
         assert_ne!(child, claude_in_front(&pane, None));
         claude_reports(&pane, child, "stop", Some("one"));
-        assert_eq!(pane.state.lock().unwrap().session_of.pid, Some(child));
+        {
+            let st = pane.state.lock().unwrap();
+            assert_eq!(st.agent_process, Some(child), "taken for the one in front");
+            assert_eq!(st.session_of.pid, Some(child));
+        }
         pane.write_input_to_session(b"text\n", "one")
             .expect("the one that reported still runs");
         pane.kill();
+    }
+
+    #[test]
+    fn a_report_that_names_no_process_moves_no_session_to_another() {
+        use crate::core::cli_agent::AgentEventKind::{PromptSubmit, SessionStart, Stop};
+        let of = |pid, over| SessionOf { pid, over };
+        let running = of(Some(11), false);
+        let ended = of(Some(11), true);
+        let unknown = of(None, false);
+        // What is kept, the report, whether it names the same session, whom it is
+        // from, what is in front, and what is kept then.
+        for (before, kind, same, reporter, front, after) in [
+            (running, Stop, true, None, Some(12), running),
+            (running, SessionStart, true, None, Some(12), running),
+            (running, Stop, true, Some(12), Some(12), of(Some(12), false)),
+            (running, Stop, false, None, Some(12), of(Some(12), false)),
+            (running, Stop, false, None, None, unknown),
+            (unknown, Stop, true, None, Some(12), of(Some(12), false)),
+            (ended, Stop, true, None, Some(12), ended),
+            (ended, Stop, true, Some(11), Some(11), ended),
+            (ended, SessionStart, true, Some(11), Some(11), running),
+            (ended, PromptSubmit, true, None, Some(11), running),
+            (ended, Stop, true, Some(12), Some(12), of(Some(12), false)),
+            (ended, Stop, false, Some(11), Some(11), running),
+        ] {
+            let mut kept = before;
+            kept.reported(kind, same, reporter, front);
+            assert_eq!(
+                kept, after,
+                "{before:?}: {kind:?}, {same}, {reporter:?}, {front:?}"
+            );
+        }
     }
 
     /// The process of the agent before must not stand in the way of the next one,
@@ -9021,6 +9111,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_ne!(st.agent_clock.generation, before);
         assert!(st.agent_clock.last_event.is_some());
@@ -9053,6 +9144,7 @@ mod tests {
                 event(AgentEventKind::PromptSubmit),
                 event(AgentEventKind::Stop),
             ],
+            None,
             None,
             None,
             None,

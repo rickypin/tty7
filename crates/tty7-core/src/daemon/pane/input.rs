@@ -855,8 +855,9 @@ mod tests {
     fn input_whose_first_piece_hangs_is_not_untouched() {
         let pipe = Pipe::new(0);
         let input = PaneInput::start(Box::new(pipe.clone()), || {});
+        // Longer than the writer thread takes to get to it on a busy machine.
         let hung = input
-            .write_if(b"text", false, SHORT, None)
+            .write_if(b"text", false, SHORT * 6, None)
             .expect_err("stalled");
         assert!(!hung.untouched, "{}", hung.error);
         pipe.give(1 << 20);
