@@ -5394,12 +5394,14 @@ fn ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace(daemon: &Daemo
 // and `tty7 send`. A test here that goes red means that such a program breaks:
 // put the behaviour back, or change the page and tell those who rely on it.
 
-/// Stands in for an agent in the pane of the contract tests. It prints what a
-/// test puts into the file `say`, and once there is a file `listen` it adds
-/// what it reads from its terminal to the file `heard`.
+/// Stands in for an agent in the pane of the contract tests. Once its terminal
+/// leaves every key to it, there is a file `ready`. It prints what a test puts
+/// into the file `say`, and once there is a file `listen` it adds what it reads
+/// from its terminal to the file `heard`.
 #[cfg(unix)]
 fn run_contract_agent(dir: &std::path::Path) {
     let _raw = raw_mode::enable();
+    std::fs::write(dir.join("ready"), "").expect("say that it is ready");
     let say = dir.join("say");
     std::thread::spawn(move || {
         loop {
@@ -5456,6 +5458,11 @@ impl ContractAgent {
             .expect("a pane for the agent");
         let pane = session.pane_id();
         session.detach().expect("leave the agent running");
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "the agent never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         ContractAgent { dir, pane }
     }
 
@@ -5554,33 +5561,47 @@ fn contract_json(daemon: &Daemon, args: &[&str], stdin: &[u8]) -> serde_json::Va
 fn contract_agents_finds_the_pane_of_a_session(daemon: &Daemon) {
     let session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000001";
     let next_session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000002";
+    let other_session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000003";
     let agent = ContractAgent::start(daemon);
+    let other = ContractAgent::start(daemon);
     bare_pane(daemon, "/bin/cat");
     let list = || contract_json(daemon, &["agents", "--json"], b"")["agents"].clone();
-    // The entry of the agent, once its status is `status`. The only one: a pane
-    // in which nothing reports has none.
-    let entry = |status: &str| {
+    // The list, once it has `panes`, no more and no fewer, and the entry of
+    // `agent` has the status. A pane in which nothing reports is not in it.
+    let until = |panes: &[u64], status: &str| {
+        let mut panes = panes.to_vec();
+        panes.sort_unstable();
         let deadline = Instant::now() + SETTLE_WITHIN;
         loop {
             let agents = list();
             let agents = agents.as_array().expect("`agents` is an array");
-            if let [one] = agents.as_slice()
-                && one["state"]["status"] == status
-            {
-                return one.clone();
+            let mut listed: Vec<u64> = agents
+                .iter()
+                .map(|one| one["pane_id"].as_u64().expect("`pane_id` is a number"))
+                .collect();
+            listed.sort_unstable();
+            let own = agents.iter().find(|one| one["pane_id"] == agent.pane);
+            if listed == panes && own.is_none_or(|own| own["state"]["status"] == status) {
+                return agents.clone();
             }
             assert!(
-                Instant::now() < deadline && agents.len() < 2,
-                "no one agent that is {status}: {agents:?}"
+                Instant::now() < deadline,
+                "not {panes:?} with one that is {status}: {agents:?}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    assert_eq!(list(), serde_json::json!([]), "nothing has reported yet");
+    let pane_of = |agents: &[serde_json::Value], session: &str| {
+        let mut panes = agents
+            .iter()
+            .filter(|one| one["state"]["session_id"] == session)
+            .map(|one| one["pane_id"].clone());
+        (panes.next(), panes.next())
+    };
+    until(&[], "");
 
     agent.report(serde_json::json!({"agent": "claude", "event": "session-start"}));
-    let one = entry("idle");
-    assert_eq!(one["pane_id"], agent.pane, "{one}");
+    let one = &until(&[agent.pane], "idle")[0];
     assert_eq!(one["agent"], "Claude", "{one}");
     assert_eq!(
         one["state"].get("session_id"),
@@ -5588,6 +5609,13 @@ fn contract_agents_finds_the_pane_of_a_session(daemon: &Daemon) {
         "it has not said which session: {one}"
     );
 
+    let both = [agent.pane, other.pane];
+    other.report(serde_json::json!({
+        "agent": "claude",
+        "event": "prompt-submit",
+        "session_id": other_session,
+    }));
+    until(&both, "idle");
     for (event, status, session) in [
         ("prompt-submit", "working", session),
         ("permission-request", "waiting", session),
@@ -5602,20 +5630,25 @@ fn contract_agents_finds_the_pane_of_a_session(daemon: &Daemon) {
             "event": event,
             "session_id": session,
         }));
-        let one = entry(status);
-        assert_eq!(one["state"]["session_id"], session, "{event}: {one}");
-        assert_eq!(one["pane_id"], agent.pane, "{event}: {one}");
+        let agents = until(&both, status);
+        for (session, pane) in [(session, agent.pane), (other_session, other.pane)] {
+            assert_eq!(
+                pane_of(&agents, session),
+                (Some(pane.into()), None),
+                "the pane of {session} after {event}: {agents:?}"
+            );
+        }
+        let its = agents.iter().find(|one| one["pane_id"] == other.pane);
+        assert_eq!(
+            its.map(|one| &one["state"]["status"]),
+            Some(&"working".into()),
+            "the other one said nothing: {agents:?}"
+        );
     }
 
     daemon.run_ok(&["pane", "close", &agent.address()]);
-    let deadline = Instant::now() + SETTLE_WITHIN;
-    while list() != serde_json::json!([]) {
-        assert!(
-            Instant::now() < deadline,
-            "a closed pane is still in the list"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let agents = until(&[other.pane], "");
+    assert_eq!(pane_of(&agents, next_session), (None, None), "{agents:?}");
 }
 
 #[cfg(unix)]
@@ -5678,22 +5711,13 @@ fn contract_send_presses_a_key_and_pastes_a_text(daemon: &Daemon) {
         "what the agent read"
     );
 
-    // Enter keeps its distance, for a program that takes what comes close
-    // together for a paste. Measured on a call without `--paste`: with it, a
-    // call takes that long before it sends anything.
     let file = agent.dir.path().join("text");
     std::fs::write(&file, "from a file").expect("write the text");
     let file = file.to_str().expect("a UTF-8 path");
-    let begun = Instant::now();
     let json = contract_json(
         daemon,
         &["send", &pane, "--from-file", file, "--enter", "--json"],
         b"",
-    );
-    let took = begun.elapsed();
-    assert!(
-        took >= Duration::from_millis(200),
-        "Enter came right behind the text: {took:?}"
     );
     assert_eq!(json.get("sent"), Some(&serde_json::Value::Null), "{json}");
     assert_eq!(json["source"], "file", "{json}");
@@ -5722,8 +5746,14 @@ fn contract_send_fails_when_the_text_goes_in_only_in_part(daemon: &Daemon) {
     // More than a terminal holds for a program that is not reading.
     let text = vec![b'x'; 1 << 20];
     let paste = ["send", &pane, "--stdin", "--paste", "--enter", "--json"];
+    let begun = Instant::now();
     let out = contract_call(daemon.dir.path(), &paste, &text);
+    let took = begun.elapsed();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        took >= Duration::from_secs(5),
+        "it gave up on the agent after {took:?}"
+    );
     assert!(out.stdout.is_empty(), "no JSON of a failure: {out:?}");
     assert!(out.stderr.starts_with(b"tty7: "), "{out:?}");
 

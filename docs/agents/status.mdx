@@ -88,7 +88,8 @@ that is a turn that was done before, you are not told of it again.
 
 The same three states are what `tty7 agents` reports as `working` / `waiting` /
 `done`, and what [`tty7 wait`](/agents/orchestration) blocks on. A fourth state,
-`idle`, carries no dot — it is an agent that has not started a turn.
+`idle`, carries no dot: it is an agent that has not started a turn, or one that
+has said nothing for so long that tty7 no longer takes it to be at work.
 
 ## Notifications
 

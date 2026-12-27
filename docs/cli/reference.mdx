@@ -299,8 +299,8 @@ table.
 
 An entry of `agents` is `{"pane_id","agent","state":{"status","session_id",...}}`:
 `agent` is spelled as in `"Claude"`, and `session_id` is the agent's own id of its
-session, `null` until it reports one. These four are what
-[a program can rely on](/cli/programs#finding-the-pane).
+session, `null` as long as neither its reports nor its command line name one.
+These four are what [a program can rely on](/cli/programs#finding-the-pane).
 
 ### `tty7 trace [OPTIONS] -- CMD...`
 
