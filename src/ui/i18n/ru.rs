@@ -128,7 +128,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsThemeDraft => "Изменения темы показываются до сохранения.",
         L10nKey::SearchTabs => "Поиск вкладок…",
         L10nKey::SearchFiles => "Поиск файлов…",
-        L10nKey::PanelSearchPlaceholder => "Поиск в файлах…",
+        L10nKey::PanelSearchPlaceholder => "Поиск…",
         L10nKey::PanelSearchWholeWord => "Слово целиком",
         L10nKey::PanelSearchIdle => "Поиск в содержимом всех файлов в:",
         L10nKey::PanelSearchNoFolder => "Нет папки для поиска.",
@@ -164,7 +164,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchTabTerminals => "Терминалы",
         L10nKey::SearchTabHosts => "Хосты",
         L10nKey::SearchTabSymbols => "Символы",
-        L10nKey::SearchPlaceholderAll => "Поиск файлов, команд, терминалов и хостов…",
+        L10nKey::SearchPlaceholderAll => "Поиск терминалов, сеансов, хостов и команд…",
         L10nKey::SearchPlaceholderActions => "Поиск команд…",
         L10nKey::SearchPlaceholderTerminals => "Поиск открытых вкладок, оболочек и агентов…",
         L10nKey::SearchPlaceholderHosts => "Поиск хостов или user@host для подключения…",
@@ -2823,7 +2823,11 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopyJoinWrapped => "Склеивать перенесённые строки при копировании",
         L10nKey::SettingsCopyJoinWrappedDesc => {
-            "В панели Claude Code склеивать строки, которые Claude перенёс у края панели, чтобы абзац вставлялся одной строкой. ⌘⌥C или «Копировать как есть» копируют их как на экране"
+            if cfg!(target_os = "macos") {
+                "В панели Claude Code склеивать строки, которые Claude перенёс у края панели, чтобы абзац вставлялся одной строкой. ⌘⌥C или «Копировать как есть» копируют их как на экране."
+            } else {
+                "В панели Claude Code склеивать строки, которые Claude перенёс у края панели, чтобы абзац вставлялся одной строкой. Win+Alt+C или «Копировать как есть» копируют их как на экране."
+            }
         }
     })
 }

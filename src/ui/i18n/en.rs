@@ -124,7 +124,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
 
         L10nKey::SearchTabs => "Search tabs…",
         L10nKey::SearchFiles => "Search files…",
-        L10nKey::PanelSearchPlaceholder => "Search in files…",
+        L10nKey::PanelSearchPlaceholder => "Find…",
         L10nKey::PanelSearchWholeWord => "Match whole word",
         L10nKey::PanelSearchIdle => "Search the contents of every file under:",
         L10nKey::PanelSearchNoFolder => "No folder to search.",
@@ -160,7 +160,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchTabTerminals => "Terminals",
         L10nKey::SearchTabHosts => "Hosts",
         L10nKey::SearchTabSymbols => "Symbols",
-        L10nKey::SearchPlaceholderAll => "Search files, actions, terminals and hosts…",
+        L10nKey::SearchPlaceholderAll => "Search terminals, sessions, hosts and commands…",
         L10nKey::SearchPlaceholderActions => "Search commands…",
         L10nKey::SearchPlaceholderTerminals => "Search open tabs, shells and agents…",
         L10nKey::SearchPlaceholderHosts => "Search hosts, or type user@host to connect…",
@@ -2727,7 +2727,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsCopyJoinWrapped => "Join wrapped lines when copying",
         L10nKey::SettingsCopyJoinWrappedDesc => {
-            "In a Claude Code pane, rejoin the lines Claude wrapped at the pane's edge, so a paragraph pastes as one line. ⌘⌥C or Copy Raw copies them as shown"
+            if cfg!(target_os = "macos") {
+                "In a Claude Code pane, rejoin the lines Claude wrapped at the pane's edge, so a paragraph pastes as one line. ⌘⌥C or Copy Raw copies them as shown."
+            } else {
+                "In a Claude Code pane, rejoin the lines Claude wrapped at the pane's edge, so a paragraph pastes as one line. Win+Alt+C or Copy Raw copies them as shown."
+            }
         }
     }
 }

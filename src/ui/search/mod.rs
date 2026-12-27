@@ -127,6 +127,24 @@ mod tests {
         assert_eq!(SearchTab::Terminals.step(true), SearchTab::Sessions);
     }
 
+    /// The All tab's box names what the tab searches: each tab of the row, and
+    /// no files. Not checked in Russian, which declines the names.
+    #[test]
+    fn the_all_tab_offers_what_it_searches() {
+        for lang in ["en", "zh-CN", "ja-JP"] {
+            crate::ui::i18n::set_locale(lang);
+            let offered = SearchTab::All.placeholder().to_lowercase();
+            assert_eq!(SearchTab::ORDER[0], SearchTab::All);
+            for tab in &SearchTab::ORDER[1..] {
+                let name = tab.title().to_lowercase();
+                assert!(offered.contains(&name), "{lang}: {offered} has no {name}");
+            }
+            let files = SearchTab::Files.title().to_lowercase();
+            assert!(!offered.contains(&files), "{lang}: {offered}");
+        }
+        crate::ui::i18n::set_locale("en");
+    }
+
     #[test]
     fn files_is_reached_by_its_chord_not_by_the_row() {
         assert!(!SearchTab::ORDER.contains(&SearchTab::Files));

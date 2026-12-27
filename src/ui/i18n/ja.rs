@@ -135,7 +135,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
 
         L10nKey::SearchTabs => "タブを検索…",
         L10nKey::SearchFiles => "ファイルを検索…",
-        L10nKey::PanelSearchPlaceholder => "ファイル内を検索…",
+        L10nKey::PanelSearchPlaceholder => "検索…",
         L10nKey::PanelSearchWholeWord => "単語単位で検索",
         L10nKey::PanelSearchIdle => "次のフォルダー内のすべてのファイルの内容を検索します：",
         L10nKey::PanelSearchNoFolder => "検索するフォルダーがありません",
@@ -171,7 +171,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchTabTerminals => "ターミナル",
         L10nKey::SearchTabHosts => "ホスト",
         L10nKey::SearchTabSymbols => "シンボル",
-        L10nKey::SearchPlaceholderAll => "ファイル、アクション、ターミナル、ホストを検索…",
+        L10nKey::SearchPlaceholderAll => "ターミナル、セッション、ホスト、コマンドを検索…",
         L10nKey::SearchPlaceholderActions => "コマンドを検索…",
         L10nKey::SearchPlaceholderTerminals => "開いているタブ、シェル、エージェントを検索…",
         L10nKey::SearchPlaceholderHosts => "ホストを検索、または user@host を入力して接続…",
@@ -2809,7 +2809,11 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsCopyJoinWrapped => "コピー時に折り返し行をつなげる",
         L10nKey::SettingsCopyJoinWrappedDesc => {
-            "Claude Code のペインで、Claude が画面端で折り返した行をつなげ、段落を 1 行として貼り付けます。⌘⌥C または「そのままコピー」で表示どおりにコピーします"
+            if cfg!(target_os = "macos") {
+                "Claude Code のペインで、Claude が画面端で折り返した行をつなげ、段落を 1 行として貼り付けます。⌘⌥C または「そのままコピー」で表示どおりにコピーします"
+            } else {
+                "Claude Code のペインで、Claude が画面端で折り返した行をつなげ、段落を 1 行として貼り付けます。Win+Alt+C または「そのままコピー」で表示どおりにコピーします"
+            }
         }
     })
 }
