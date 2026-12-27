@@ -12,6 +12,8 @@ use tty7_core::daemon::protocol::{DaemonMsg, PROTOCOL_VERSION, ShellSpec, WinSiz
 const DAEMON_ENV: &str = "TTY7_CLI_E2E_DAEMON";
 const PASTE_AWARE_FIXTURE_ARG: &str = "--tty7-e2e-paste-aware-fixture";
 const TRACE_FIXTURE_ARG: &str = "--tty7-e2e-trace-fixture";
+#[cfg(unix)]
+const CONTRACT_AGENT_ARG: &str = "--tty7-e2e-contract-agent";
 const PASTE_AWARE_TEXT: &str = "tty7 paste aware input";
 const PI_FIXTURE: &str = include_str!("../../tty7-core/tests/fixtures/agent_stream/pi.jsonl");
 const CLAUDE_FIXTURE: &str =
@@ -43,6 +45,14 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == TRACE_FIXTURE_ARG) {
         run_trace_fixture();
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(dir) = std::env::args()
+        .skip_while(|arg| arg != CONTRACT_AGENT_ARG)
+        .nth(1)
+    {
+        run_contract_agent(std::path::Path::new(&dir));
         return;
     }
     if std::env::var(DAEMON_ENV).as_deref() == Ok("1") {
@@ -253,6 +263,26 @@ fn main() {
         (
             "ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace",
             ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace,
+        ),
+        #[cfg(unix)]
+        (
+            "contract_agents_finds_the_pane_of_a_session",
+            contract_agents_finds_the_pane_of_a_session,
+        ),
+        #[cfg(unix)]
+        (
+            "contract_send_presses_a_key_and_pastes_a_text",
+            contract_send_presses_a_key_and_pastes_a_text,
+        ),
+        #[cfg(unix)]
+        (
+            "contract_send_fails_when_the_text_goes_in_only_in_part",
+            contract_send_fails_when_the_text_goes_in_only_in_part,
+        ),
+        #[cfg(unix)]
+        (
+            "contract_exit_codes_tell_a_wrong_call_from_a_failed_one",
+            contract_exit_codes_tell_a_wrong_call_from_a_failed_one,
         ),
     ];
 
@@ -5358,4 +5388,446 @@ fn ws_attach_and_detach_refuse_and_leave_the_holder_its_workspace(daemon: &Daemo
         wrong.is_empty() && disturbed.is_empty(),
         "{wrong:#?} {disturbed:#?}"
     );
+}
+
+// What `docs/cli/programs.mdx` promises to a program that calls `tty7 agents`
+// and `tty7 send`. A test here that goes red means that such a program breaks:
+// put the behaviour back, or change the page and tell those who rely on it.
+
+/// Stands in for an agent in the pane of the contract tests. Once its terminal
+/// leaves every key to it, there is a file `ready`. It prints what a test puts
+/// into the file `say`, and once there is a file `listen` it adds what it reads
+/// from its terminal to the file `heard`.
+#[cfg(unix)]
+fn run_contract_agent(dir: &std::path::Path) {
+    let _raw = raw_mode::enable();
+    std::fs::write(dir.join("ready"), "").expect("say that it is ready");
+    let say = dir.join("say");
+    std::thread::spawn(move || {
+        loop {
+            if let Ok(bytes) = std::fs::read(&say) {
+                std::fs::remove_file(&say).expect("take what there is to say");
+                let mut out = std::io::stdout();
+                out.write_all(&bytes)
+                    .and_then(|()| out.flush())
+                    .expect("say it");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    while !dir.join("listen").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut heard = std::fs::File::create(dir.join("heard")).expect("the file of what is heard");
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match std::io::stdin().read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => heard.write_all(&chunk[..n]).expect("keep what is heard"),
+        }
+    }
+}
+
+/// A pane that [`run_contract_agent`] runs in, under the name of Claude.
+#[cfg(unix)]
+struct ContractAgent {
+    dir: tempfile::TempDir,
+    pane: u64,
+}
+
+#[cfg(unix)]
+impl ContractAgent {
+    fn start(daemon: &Daemon) -> ContractAgent {
+        let dir = tempfile::tempdir().expect("a directory for the agent");
+        let shell = ShellSpec {
+            program: fake_agent(dir.path(), "claude").display().to_string(),
+            args: vec![
+                CONTRACT_AGENT_ARG.into(),
+                dir.path().to_str().expect("a UTF-8 path").into(),
+            ],
+            args_are_tty7_defaults: false,
+        };
+        let size = WinSize {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        };
+        let session = PaneClient::at(daemon.pane_endpoint())
+            .spawn(None, size, Some(shell), None, None)
+            .expect("a pane for the agent");
+        let pane = session.pane_id();
+        session.detach().expect("leave the agent running");
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "the agent never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ContractAgent { dir, pane }
+    }
+
+    fn address(&self) -> String {
+        format!("%{}", self.pane)
+    }
+
+    fn say(&self, bytes: &[u8]) {
+        let whole = self.dir.path().join("say.new");
+        std::fs::write(&whole, bytes).expect("write what the agent is to say");
+        std::fs::rename(whole, self.dir.path().join("say")).expect("have the agent say it");
+    }
+
+    /// Reports the way an agent's status hook does when it has only the
+    /// terminal to report through.
+    fn report(&self, event: serde_json::Value) {
+        let sentinel = tty7_core::core::cli_agent::AGENT_EVENT_SENTINEL;
+        self.say(format!("\x1b]777;notify;{sentinel};{event}\x07").as_bytes());
+    }
+
+    fn listen(&self) {
+        std::fs::write(self.dir.path().join("listen"), "").expect("let the agent listen");
+    }
+
+    /// All that the agent has read, once that ends with `last`.
+    fn heard_up_to(&self, last: &[u8]) -> Vec<u8> {
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            let heard = std::fs::read(self.dir.path().join("heard")).unwrap_or_default();
+            if heard.ends_with(last) {
+                return heard;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the agent never read {:?} last; the end of what it read: {:?}",
+                String::from_utf8_lossy(last),
+                String::from_utf8_lossy(&heard[heard.len().saturating_sub(200)..]),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Has the agent switch bracketed paste on or off, and waits until the
+    /// server knows.
+    fn bracketed_paste(&self, daemon: &Daemon, on: bool) {
+        self.say(if on { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            let procs = daemon.run_json(&["procs", &self.address()]);
+            if procs["context"]["bracketed_paste"] == on {
+                return;
+            }
+            assert!(Instant::now() < deadline, "still not {on}: {procs}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// `tty7 args` as another program calls it: `TTY7_CONFIG_DIR` is all it says
+/// of the server, and nothing else is in the environment but a home directory
+/// with nothing in it, for the CLI not to look into the real one.
+#[cfg(unix)]
+fn contract_call(config_dir: &std::path::Path, args: &[&str], stdin: &[u8]) -> Output {
+    let home = tempfile::tempdir().expect("an empty home directory");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tty7"))
+        .args(args)
+        .env_clear()
+        .env("TTY7_CONFIG_DIR", config_dir)
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("could not run tty7 {args:?}: {e}"));
+    // A call that is refused may end without reading any of it.
+    let _ = child
+        .stdin
+        .take()
+        .expect("stdin was piped")
+        .write_all(stdin);
+    child.wait_with_output().expect("tty7 ran to completion")
+}
+
+/// The JSON of a call that succeeds, which is all there is on stdout.
+#[cfg(unix)]
+fn contract_json(daemon: &Daemon, args: &[&str], stdin: &[u8]) -> serde_json::Value {
+    let out = contract_call(daemon.dir.path(), args, stdin);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{args:?} printed something else than JSON ({e}): {out:?}"));
+    assert!(json.is_object(), "{args:?}: {json}");
+    json
+}
+
+#[cfg(unix)]
+fn contract_agents_finds_the_pane_of_a_session(daemon: &Daemon) {
+    let session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000001";
+    let next_session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000002";
+    let other_session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000003";
+    let agent = ContractAgent::start(daemon);
+    let other = ContractAgent::start(daemon);
+    bare_pane(daemon, "/bin/cat");
+    let list = || contract_json(daemon, &["agents", "--json"], b"")["agents"].clone();
+    // The list, once it has `panes`, no more and no fewer, and the entry of
+    // `agent` has the status. A pane in which nothing reports is not in it.
+    let until = |panes: &[u64], status: &str| {
+        let mut panes = panes.to_vec();
+        panes.sort_unstable();
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            let agents = list();
+            let agents = agents.as_array().expect("`agents` is an array");
+            let mut listed: Vec<u64> = agents
+                .iter()
+                .map(|one| one["pane_id"].as_u64().expect("`pane_id` is a number"))
+                .collect();
+            listed.sort_unstable();
+            let own = agents.iter().find(|one| one["pane_id"] == agent.pane);
+            if listed == panes && own.is_none_or(|own| own["state"]["status"] == status) {
+                return agents.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not {panes:?} with one that is {status}: {agents:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pane_of = |agents: &[serde_json::Value], session: &str| {
+        let mut panes = agents
+            .iter()
+            .filter(|one| one["state"]["session_id"] == session)
+            .map(|one| one["pane_id"].clone());
+        (panes.next(), panes.next())
+    };
+    until(&[], "");
+
+    agent.report(serde_json::json!({"agent": "claude", "event": "session-start"}));
+    let one = &until(&[agent.pane], "idle")[0];
+    assert_eq!(one["agent"], "Claude", "{one}");
+    assert_eq!(
+        one["state"].get("session_id"),
+        Some(&serde_json::Value::Null),
+        "it has not said which session: {one}"
+    );
+
+    let both = [agent.pane, other.pane];
+    other.report(serde_json::json!({
+        "agent": "claude",
+        "event": "prompt-submit",
+        "session_id": other_session,
+    }));
+    until(&both, "idle");
+    for (event, status, session) in [
+        ("prompt-submit", "working", session),
+        ("permission-request", "waiting", session),
+        ("tool-complete", "working", session),
+        ("question-asked", "waiting", session),
+        ("stop", "done", session),
+        ("session-start", "idle", session),
+        ("prompt-submit", "working", next_session),
+    ] {
+        agent.report(serde_json::json!({
+            "agent": "claude",
+            "event": event,
+            "session_id": session,
+        }));
+        let agents = until(&both, status);
+        for (session, pane) in [(session, agent.pane), (other_session, other.pane)] {
+            assert_eq!(
+                pane_of(&agents, session),
+                (Some(pane.into()), None),
+                "the pane of {session} after {event}: {agents:?}"
+            );
+        }
+        let its = agents.iter().find(|one| one["pane_id"] == other.pane);
+        assert_eq!(
+            its.map(|one| &one["state"]["status"]),
+            Some(&"working".into()),
+            "the other one said nothing: {agents:?}"
+        );
+    }
+
+    daemon.run_ok(&["pane", "close", &agent.address()]);
+    let agents = until(&[other.pane], "");
+    assert_eq!(pane_of(&agents, next_session), (None, None), "{agents:?}");
+}
+
+#[cfg(unix)]
+fn contract_send_presses_a_key_and_pastes_a_text(daemon: &Daemon) {
+    let agent = ContractAgent::start(daemon);
+    let pane = agent.address();
+    agent.listen();
+    agent.bracketed_paste(daemon, true);
+
+    let json = contract_json(daemon, &["send", &pane, "--key", "C-s", "--json"], b"");
+    assert_eq!(json["pane"], agent.pane, "{json}");
+    assert_eq!(json["sent"], "", "{json}");
+    assert_eq!(json["source"], "none", "{json}");
+    assert_eq!(json["bytes"], 0, "{json}");
+    assert_eq!(json["paste"], false, "{json}");
+    assert_eq!(json["bracketed"], false, "{json}");
+    assert_eq!(
+        json.get("bracketed_paste_mode"),
+        Some(&serde_json::Value::Null),
+        "{json}"
+    );
+    assert_eq!(json["enter"], false, "{json}");
+    assert_eq!(json["keys"], serde_json::json!(["c-s"]), "{json}");
+    assert_eq!(agent.heard_up_to(b"\x13"), b"\x13");
+
+    // One paste, whatever is in the text: also what would end it, or interrupt
+    // the program. The Enter comes after it.
+    let text = "first line\r\nsecond, \u{4e2d}\u{6587}\n\tthird\x1b[201~\x03";
+    let paste = ["send", &pane, "--stdin", "--paste", "--enter", "--json"];
+    let json = contract_json(daemon, &paste, text.as_bytes());
+    assert_eq!(json["pane"], agent.pane, "{json}");
+    assert_eq!(
+        json.get("sent"),
+        Some(&serde_json::Value::Null),
+        "a text from stdin is not repeated: {json}"
+    );
+    assert_eq!(json["source"], "stdin", "{json}");
+    assert_eq!(json["bytes"], text.len(), "{json}");
+    assert_eq!(json["paste"], true, "{json}");
+    assert_eq!(json["bracketed"], true, "{json}");
+    assert_eq!(json["bracketed_paste_mode"], true, "{json}");
+    assert_eq!(json["enter"], true, "{json}");
+    assert_eq!(json["keys"], serde_json::json!(["enter"]), "{json}");
+    let framed = "\x13\x1b[200~first line\nsecond, \u{4e2d}\u{6587}\n\tthird[201~\x1b[201~\r";
+    assert_eq!(
+        String::from_utf8_lossy(&agent.heard_up_to(b"\r")),
+        framed,
+        "what the agent read"
+    );
+
+    // Without bracketed paste there is no telling a line break from Enter. That
+    // is no failure, and `bracketed` says it.
+    agent.bracketed_paste(daemon, false);
+    let json = contract_json(daemon, &paste, b"one\ntwo");
+    assert_eq!(json["bracketed"], false, "{json}");
+    assert_eq!(json["bracketed_paste_mode"], false, "{json}");
+    assert_eq!(
+        String::from_utf8_lossy(&agent.heard_up_to(b"two\r")),
+        format!("{framed}one\rtwo\r"),
+        "what the agent read"
+    );
+
+    let file = agent.dir.path().join("text");
+    std::fs::write(&file, "from a file").expect("write the text");
+    let file = file.to_str().expect("a UTF-8 path");
+    let json = contract_json(
+        daemon,
+        &["send", &pane, "--from-file", file, "--enter", "--json"],
+        b"",
+    );
+    assert_eq!(json.get("sent"), Some(&serde_json::Value::Null), "{json}");
+    assert_eq!(json["source"], "file", "{json}");
+
+    // The text goes first, whatever the order in the call.
+    let json = contract_json(
+        daemon,
+        &["send", "--key", "C-s", &pane, "an argument", "--json"],
+        b"",
+    );
+    assert_eq!(json["sent"], "an argument", "{json}");
+    assert_eq!(json["source"], "argument", "{json}");
+    assert_eq!(
+        String::from_utf8_lossy(&agent.heard_up_to(b"argument\x13")),
+        format!("{framed}one\rtwo\rfrom a file\ran argument\x13"),
+        "what the agent read"
+    );
+}
+
+#[cfg(unix)]
+fn contract_send_fails_when_the_text_goes_in_only_in_part(daemon: &Daemon) {
+    let agent = ContractAgent::start(daemon);
+    let pane = agent.address();
+    agent.bracketed_paste(daemon, true);
+
+    // More than a terminal holds for a program that is not reading.
+    let text = vec![b'x'; 1 << 20];
+    let paste = ["send", &pane, "--stdin", "--paste", "--enter", "--json"];
+    let begun = Instant::now();
+    let out = contract_call(daemon.dir.path(), &paste, &text);
+    let took = begun.elapsed();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        took >= Duration::from_secs(5),
+        "it gave up on the agent after {took:?}"
+    );
+    assert!(out.stdout.is_empty(), "no JSON of a failure: {out:?}");
+    assert!(out.stderr.starts_with(b"tty7: "), "{out:?}");
+
+    // The part that went in is a paste that has ended, and was not submitted:
+    // what is typed next comes right behind it.
+    agent.listen();
+    contract_json(daemon, &["send", &pane, "--key", "C-s", "--json"], b"");
+    let heard = agent.heard_up_to(b"\x13");
+    let part = heard
+        .strip_prefix(b"\x1b[200~")
+        .and_then(|rest| rest.strip_suffix(b"\x1b[201~\x13"))
+        .unwrap_or_else(|| {
+            let end = &heard[heard.len().saturating_sub(40)..];
+            panic!("no paste with a start and an end: {:?}", end.escape_ascii());
+        });
+    assert!(
+        !part.is_empty() && part.len() < text.len(),
+        "{}",
+        part.len()
+    );
+    assert!(part.iter().all(|&b| b == b'x'), "something else went in");
+}
+
+#[cfg(unix)]
+fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
+    let agent = ContractAgent::start(daemon);
+    let pane = agent.address();
+    agent.listen();
+    let closed = format!("%{}", bare_pane(daemon, "/bin/cat"));
+    daemon.run_ok(&["pane", "close", &closed]);
+
+    let server = daemon.dir.path();
+    let no_server = tempfile::tempdir().expect("a config directory without a server");
+    let no_server = no_server.path();
+    let mut wrong = Vec::new();
+    for (code, config_dir, args) in [
+        // Not a call that can be made: nothing is done.
+        (2, server, &["agents", "--json", "--no-such-flag"][..]),
+        (2, server, &["send", &pane, "--key", "no-such-key"]),
+        (2, server, &["send", &pane, "--key", "C-s", "--key", "no"]),
+        (2, server, &["send", &pane, "a text", "--stdin"]),
+        (2, server, &["send", "", "--key", "C-s"]),
+        (2, server, &["send", "", "--stdin", "--paste", "--enter"]),
+        // The pane is not there, or not any more.
+        (1, server, &["send", "%999999", "--key", "C-s", "--json"]),
+        (
+            1,
+            server,
+            &["send", "%999999", "--stdin", "--paste", "--enter", "--json"],
+        ),
+        (1, server, &["send", &closed, "--key", "C-s", "--json"]),
+        // The server is not there.
+        (1, no_server, &["agents", "--json"]),
+        (1, no_server, &["send", &pane, "--key", "C-s", "--json"]),
+        (
+            1,
+            no_server,
+            &["send", &pane, "--stdin", "--paste", "--enter", "--json"],
+        ),
+    ] {
+        let out = contract_call(config_dir, args, b"a text");
+        if out.status.code() != Some(code) || !out.stdout.is_empty() || out.stderr.is_empty() {
+            wrong.push(format!("{args:?} is not a {code}: {out:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for endpoint in ["control.sock", "daemon.sock"] {
+        assert!(
+            !no_server.join(endpoint).exists(),
+            "a call started a server"
+        );
+    }
+
+    // None of it reached the agent.
+    contract_json(daemon, &["send", &pane, "--key", "C-q", "--json"], b"");
+    assert_eq!(agent.heard_up_to(b"\x11"), b"\x11");
 }

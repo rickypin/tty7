@@ -6390,6 +6390,26 @@ mod tests {
         assert_eq!(backend.sent, vec![(3, b"x".to_vec())]);
     }
 
+    /// `docs/cli/programs.mdx` promises these 200 ms to the program in the pane,
+    /// which can take what comes close together for a paste.
+    #[test]
+    fn send_leaves_200_ms_before_each_key_but_a_first_one() {
+        for (args, sends) in [
+            (&["tty7", "send", "%1", "text", "--enter"][..], 2),
+            (&["tty7", "send", "%1", "text", "--paste", "--enter"], 2),
+            (&["tty7", "send", "%1", "--key", "up", "--key", "enter"], 2),
+        ] {
+            let mut backend = mock();
+            backend.procs_reply = procs_with_paste_mode(Some(true));
+            run_cli(args, &Context::default(), &mut backend);
+            assert_eq!(backend.sent_at.len(), sends, "{args:?}");
+            for two in backend.sent_at.windows(2) {
+                let gap = two[1] - two[0];
+                assert!(gap >= Duration::from_millis(200), "{args:?}: {gap:?}");
+            }
+        }
+    }
+
     #[test]
     fn send_paste_frames_only_for_a_pane_that_switched_bracketed_paste_on() {
         let mut backend = mock();

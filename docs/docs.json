@@ -94,6 +94,7 @@
             "pages": [
               "cli/overview",
               "cli/reference",
+              "cli/programs",
               "cli/agent-skill"
             ]
           }

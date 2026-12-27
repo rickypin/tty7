@@ -136,6 +136,8 @@ pub mod mock {
         pub remote: bool,
         pub next_spawn_id: u64,
         pub sent: Vec<(u64, Vec<u8>)>,
+        /// When each of [`Self::sent`] went.
+        pub sent_at: Vec<std::time::Instant>,
         pub captured: Vec<(u64, bool)>,
         pub capture_segments: Vec<CaptureSegment>,
         pub procs_calls: Vec<u64>,
@@ -181,6 +183,7 @@ pub mod mock {
                 remote: false,
                 next_spawn_id: 6,
                 sent: Vec::new(),
+                sent_at: Vec::new(),
                 captured: Vec::new(),
                 capture_segments: Vec::new(),
                 procs_calls: Vec::new(),
@@ -312,6 +315,7 @@ pub mod mock {
 
         fn send_input(&mut self, pane: u64, bytes: Vec<u8>) -> Result<()> {
             self.sent.push((pane, bytes));
+            self.sent_at.push(std::time::Instant::now());
             Ok(())
         }
 

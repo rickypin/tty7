@@ -1,0 +1,178 @@
+---
+title: "Calling tty7 from a program"
+description: "What another program can rely on in `tty7 agents` and `tty7 send`."
+---
+
+Another program can find the pane that a coding agent runs in and put a message
+to that agent, by the same two commands that a person would use:
+
+```bash
+export TTY7_CONFIG_DIR=/the/config/directory/of/the/server
+unset TTY7_CONTROL_SOCK TTY7_PANE TTY7_WS
+
+tty7 agents --json                                 # which pane, and is it free to take a message
+tty7 send %83 --key C-s --json                     # a key first, if the agent needs one
+printf %s "$MESSAGE" | tty7 send %83 --stdin --paste --enter --json
+```
+
+This page says what such a program can rely on, and tests that run the real
+command against a real server hold it to that. What this page does not name can
+change in any release, even if the [command reference](/cli/reference) describes
+it.
+
+## Which server
+
+`TTY7_CONFIG_DIR` alone finds the server, and with it both of the sockets that
+the two commands use (`control.sock` and `daemon.sock`). There is no socket path
+to pass. A shell that the server runs on its own machine has the variable in its
+environment, so a program that was started in such a pane, a hook of the agent
+for one, can tell yours what it is. The far end of an SSH connection does not
+have it.
+
+- **Give it as an absolute path.** A relative one is looked up from the
+  directory that you make the call in.
+- **Take `TTY7_CONTROL_SOCK` out of the environment.** It outranks
+  `TTY7_CONFIG_DIR` for one of the two sockets, so if you inherit one from
+  elsewhere, `agents` asks one server and `send` types into another.
+- **Take `TTY7_PANE` and `TTY7_WS` out too.** They stand in for an address that
+  was left out, and you want a call without an address to fail.
+- **On Unix, keep the directory short.** If the path of a socket in it would be
+  longer than 100 bytes, the socket is in `XDG_RUNTIME_DIR` instead, or else in
+  the temporary directory. Then those variables too have to be the same for your
+  call as for the server.
+
+Neither command starts a server. Without one, they fail.
+
+## Finding the pane
+
+`tty7 agents --json` prints one JSON object. Its `agents` is an array with an
+entry for each pane that has an agent with a status, and is empty if there is
+none:
+
+```json
+{"agents": [{"pane_id": 83, "agent": "Claude", "state": {"status": "done", "session_id": "5d3a7c1e-…"}}]}
+```
+
+| Field | What it is |
+|---|---|
+| `pane_id` | The number of the pane. As an address for `send`, put a `%` in front: `%83`. |
+| `agent` | Which agent it is: `"Claude"` for Claude Code. Spelled with the capital, unlike the names elsewhere in tty7. `null` if this `tty7` does not know the agent. |
+| `state.status` | What the agent is at, see below. |
+| `state.session_id` | The agent's own id of its session: the last one that it reported or, for some agents, the one that their command line resumes. `null` as long as there is neither. |
+
+| `state.status` | Meaning |
+|---|---|
+| `idle` | It has not started a turn, its session has ended, or it has said nothing for so long that tty7 no longer takes it to be at work. |
+| `working` | It is in the middle of a turn. What it does with a message that comes now is up to the agent. |
+| `waiting` | It needs an answer from a person: a permission, a question. **Do not send**: what you send would go to that question. |
+| `done` | Its turn is over. |
+
+To find the pane of a session, compare `state.session_id`. The id changes when
+the agent reports from another session, in the same pane. This takes the
+[status hooks](/agents/status) of the agent. Without them, it is not in the list,
+or it is there with a status that does not follow what it does.
+
+**Ask again before each message.** Do not keep a `pane_id`: once the server has
+started anew, the number can belong to another pane.
+
+## Sending
+
+### A key
+
+`--key` presses a key, such as `C-s` for Ctrl-S. The
+[names of the keys](/cli/reference#tty7-send-pane-text-enter-key-key) are in the
+reference. A name that tty7 does not know is refused before anything is sent.
+What a key does is up to the program that reads it.
+
+In a call that has both a text and a `--key`, the text goes first. For a key
+that has to come before the text, make a call of its own, and wait for it to
+end.
+
+### A text
+
+`--stdin --paste --enter` sends what it reads from stdin as one paste, and
+presses Enter once after it. `send` reads stdin to its end before it sends
+anything, so close it.
+
+- If the program in the pane has switched on bracketed paste, as most coding
+  agents do, the text goes as one block: a line break in it is not an Enter. A
+  CRLF goes as a single line feed, and ASCII control characters other than tabs
+  and line breaks are left out, so nothing in the text can end the paste or press
+  a key.
+- If it has not, there is no such block, and **each line break goes as Enter**.
+  That is not a failure: the call exits 0, with `"bracketed": false`.
+- The Enter is a key of its own, at least 200 ms after the text. If the text did
+  not go in as a whole, Enter is not pressed.
+
+### What it prints
+
+With `--json`, one JSON object, only when the call succeeded:
+
+| Field | What it is |
+|---|---|
+| `pane` | The number of the pane. |
+| `sent` | The text, if it was an argument. `null` if it came from stdin or a file, so that it does not end up in your log. `""` if there was none. |
+| `source` | Where the text came from: `"argument"`, `"stdin"`, `"file"`, or `"none"`. |
+| `bytes` | The length of the text as you gave it, in bytes. |
+| `paste` | Whether you asked for a paste. |
+| `bracketed` | Whether the text went as one block, in bracketed paste. |
+| `bracketed_paste_mode` | Whether the program had bracketed paste switched on, just before the text went. `null` without `--paste`, or if the server is too old to say; then the text does not go as a block. |
+| `enter` | Whether you gave `--enter`. An Enter by `--key` is in `keys` only. |
+| `keys` | The keys pressed after the text, in order: `"c-s"` for `C-s`, `"enter"` for `--enter`. |
+
+## Exit codes
+
+| Code | `tty7 agents --json` | `tty7 send` |
+|---|---|---|
+| `0` | The list is on stdout. | The terminal of the pane has taken all of it. |
+| `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; or **only part of the text went in**. |
+| `2` | The call itself is wrong: an unknown option. | The call itself is wrong, and nothing was sent: an unknown option or key, a text after the address next to `--stdin`, an address that is empty or blank. |
+
+If a call fails, nothing is on stdout, also with `--json`, and the reason is on
+stderr.
+
+**A `send` that exits 1 may have sent something.** A program that stops reading
+its input stops taking it at some point, and after five seconds without progress
+`send` gives up:
+
+- If that was in the text, the first part of it goes in, if only once the
+  program reads again, and the rest never does. In bracketed paste, that part is
+  a paste that has ended, and nothing submits it.
+- If that was at the Enter, the text has gone in as a whole, and the Enter can
+  still go in once the program reads again.
+
+So do not repeat the call: a second copy of the text would go right behind the
+first. Look at the pane, or have a person look.
+
+## What is not promised
+
+- **That the agent has read the message, or acts on it.** `0` says that the
+  terminal has taken it. Whether a turn has begun, the agent's status or its own
+  record of the session will tell.
+- **That nothing happens between two calls.** A person can type into the pane at
+  any time, also between your key and your text, or between the text and its
+  Enter. The agent can ask a question right after you saw it `done`. It can also
+  have ended: then your message goes to the shell it was started from, and Enter
+  runs it as a command.
+- **That the status is what the agent is at.** It can lag behind the screen, and
+  an agent that has ended can stay in the list for a while. Some of it is what
+  tty7 concludes: a turn can count as `done` after Esc or Ctrl-C if the agent
+  says nothing more, and a notification from an agent without status hooks counts
+  as `waiting`. A status from a server newer than your `tty7`, which this `tty7`
+  does not know, comes out as `idle`.
+- **That a session is in one pane only.** Two panes can have the same
+  `session_id`, if somebody resumed the session in a second one. Do not guess
+  between them.
+- **Which failure an exit code 1 stands for.** The text on stderr is for people,
+  and can change. `tty7 agents --json`, asked again, gives a hint: if that fails
+  too, it is probably the server, and if the pane is not in the list any more, its
+  agent has probably ended.
+- **That a `send` of nothing finds anything out.** With an empty stdin and no
+  key to press, there is nothing to send, and the call exits 0 without looking
+  for the pane or the server. With `--paste`, an empty text is refused.
+- **The order of the entries, and any other field.** New fields can come at any
+  time, and in every object. Leave alone what you do not know.
+- **How long a call takes.** One with `--paste` takes some tenths of a second. A
+  program that reads slowly can keep a long text going for much longer than five
+  seconds. If you end a call before it has ended, you do not know how much of it
+  went in.
