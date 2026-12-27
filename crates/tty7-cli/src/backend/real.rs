@@ -293,6 +293,28 @@ impl Backend for RealBackend {
         Ok(())
     }
 
+    fn send_input_to_session(
+        &mut self,
+        pane: u64,
+        bytes: Vec<u8>,
+        session: &str,
+    ) -> Result<Option<String>> {
+        let doing = || format!("sending input to pane %{pane}");
+        // No way to the server, to another machine's for one, is nothing sent.
+        let client = match self.pane_client() {
+            Ok(client) => client,
+            Err(e) => return Ok(Some(format!("{e:#}"))),
+        };
+        match client.input_to_session(pane, &bytes, session) {
+            Ok(InputSent::Taken) => Ok(None),
+            Ok(InputSent::Withheld(why)) => Ok(Some(why)),
+            Ok(InputSent::Refused(why)) => Err(anyhow!(why).context(doing())),
+            Ok(InputSent::Unanswered(e)) => Err(over_the_pane_socket(e, doing())),
+            // It was never sent.
+            Err(e) => Ok(Some(format!("{:#}", over_the_pane_socket(e, doing())))),
+        }
+    }
+
     fn capture(&mut self, pane: u64, scrollback: bool) -> Result<Vec<CaptureSegment>> {
         let mut session = self
             .pane_client()?
@@ -507,7 +529,9 @@ impl Backend for RealBackend {
             .with_context(|| untyped("sending input to"))?;
         match sent {
             InputSent::Taken => {}
-            InputSent::Refused(why) => bail!("sending input to pane %{pane}: {why}"),
+            InputSent::Refused(why) | InputSent::Withheld(why) => {
+                bail!("sending input to pane %{pane}: {why}")
+            }
             InputSent::Unanswered(e) => return finish(session, lost(e), size),
         }
         let mut transcript = Transcript::new();

@@ -2007,6 +2007,29 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             Ok(())
         }
 
+        ClientMsg::SendInputToSession {
+            pane_id,
+            bytes,
+            session,
+        } => {
+            let mut w = write_stream;
+            let answer = match registry.get(pane_id) {
+                Some(pane) => match pane.write_input_to_session(&bytes, &session) {
+                    Ok(()) => DaemonMsg::InputAck { pane_id },
+                    Err(e) if e.untouched => {
+                        DaemonMsg::InputWithheld(format!("pane {pane_id}: {}", e.error))
+                    }
+                    Err(e) => DaemonMsg::Error(format!(
+                        "pane {pane_id}: writing its input failed: {}",
+                        e.error
+                    )),
+                },
+                None => DaemonMsg::InputWithheld(format!("no such pane {pane_id}")),
+            };
+            answer.encode(&mut w)?;
+            Ok(())
+        }
+
         ClientMsg::AgentEvent {
             pane_id,
             pid,
@@ -4648,6 +4671,55 @@ mod tests {
                 Some(DaemonMsg::InputAck { pane_id: id }),
                 "pane {id}: nothing to write is taken"
             );
+        }
+        reg.drain_and_kill();
+    }
+
+    /// The answer tells input of which nothing went in from input of which some
+    /// may have: only the first can be sent again.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_is_answered_with_whether_any_of_it_went_in() {
+        use crate::core::cli_agent::CLIAgent;
+        let reg = Arc::new(Registry::new());
+        let id = 90_303;
+        let send = |pane_id: u64, session: &str| {
+            ask(
+                &reg,
+                ClientMsg::SendInputToSession {
+                    pane_id,
+                    bytes: b"text\n".to_vec(),
+                    session: session.into(),
+                },
+            )
+        };
+        let withheld = |answer: Option<DaemonMsg>, why: &str| match answer {
+            Some(DaemonMsg::InputWithheld(m)) if m.contains(why) => {}
+            other => panic!("expected it withheld with {why:?}, got {other:?}"),
+        };
+        withheld(send(id, "one"), "no such pane 90303");
+
+        let pane = script_pane(id, "exec bash -c 'exec -a claude cat'");
+        reg.insert(pane.clone());
+        pane.run_agent_for_test(CLIAgent::Claude, "one");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while send(id, "one") != Some(DaemonMsg::InputAck { pane_id: id }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never came up"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        withheld(
+            send(id, "two"),
+            "pane 90303: its agent is not in that session",
+        );
+
+        pane.refuse_input_for_test();
+        withheld(send(id, "two"), "not in that session");
+        match send(id, "one") {
+            Some(DaemonMsg::Error(m)) if m.contains("writing its input failed") => {}
+            other => panic!("expected an error, got {other:?}"),
         }
         reg.drain_and_kill();
     }

@@ -45,6 +45,10 @@ fn main() -> std::process::ExitCode {
             eprintln!("tty7: {message}");
             std::process::ExitCode::from(2)
         }
+        Ok(commands::Outcome::NotSent(why)) => {
+            eprintln!("tty7: nothing was sent: {why}");
+            std::process::ExitCode::from(commands::NOTHING_SENT)
+        }
         // --quiet suppresses output on success, not the reason for a failure:
         // swallowing this leaves a bare exit code and nothing to debug.
         Err(e) => {

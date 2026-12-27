@@ -53,6 +53,7 @@ leaves no argument at all, which looks like an address left out on purpose.
 | 0 | success |
 | 1 | the command failed; the reason is one line on stderr, prefixed `tty7:`. Also an address that is none (`%3x`), and a `send` that names neither a text nor a key |
 | 2 | usage error — unknown verb or option, missing argument, a value the option does not take, a blank address. Nothing was done |
+| 3 | `tty7 send --if-session` failed, and nothing was sent |
 | 124 | `tty7 wait` or `tty7 exec` gave up — the `timeout(1)` convention, so "not yet" is distinguishable from "broken" |
 | 141 | Unix only: the reader hung up (`| head -1`) and SIGPIPE ended it, exactly as it ends `cat`. Not a failure. Windows reports 0 for the same thing, having no signal to imitate. |
 | *other* | only from `tty7 run` and `tty7 exec`, which pass the command's exit code through |
@@ -170,7 +171,7 @@ share kept by the *existing* pane, clamped to 0.05–0.95 — a `--ratio 70`
 silently becomes 0.95, not an error; `nan` and `inf` are usage errors. Prints
 `%NN`. JSON: `{"pane"}`.
 
-### `tty7 send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
+### `tty7 send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]… [--if-session ID]`
 Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key
 enter` — it appends CR to the text, or presses Enter on its own when there is
 none, so `tty7 send %42 --enter` runs whatever pane 42 already has typed. With
@@ -212,6 +213,13 @@ goes unframed with each line break sent as Enter — what a paste into such a pa
 has always done — and a note goes to stderr. `bracketed` says which was sent;
 `bracketed_paste_mode` is what the pane reported (`null` from a server too old
 to say). `--enter` after `--paste` submits the pasted block.
+
+`--if-session ID` sends only while the pane's agent is in the session with that
+id (`session_id` in `agents --json`), has the terminal and does not wait for an
+answer. The server checks right before it types, for the text and again for each
+key, so that the text does not end up in the shell of an agent that has ended
+since you looked, nor Enter in a permission prompt. Exit 3 means that nothing was
+sent, whatever the reason, and exit 1 that some of it was, or may have been.
 
 `--key` presses a key instead of typing characters — the arrow keys a
 permission prompt wants, the `escape` that closes a TUI, the `C-c` that stops a

@@ -31,6 +31,7 @@ mod subagent_wait;
 
 use asks::{AgentAsks, Request};
 use cwd_check::CwdCheck;
+pub use input::NotWritten;
 use input::PaneInput;
 #[cfg(unix)]
 pub(crate) use rest::ReaderHold;
@@ -943,6 +944,7 @@ struct PaneState {
     agent_process: Option<u32>,
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
+    session_of: SessionOf,
     agent_clock: AgentClock,
     /// Not carried over a daemon handoff: from there on any call that ends
     /// ends the wait, until the agent asks again.
@@ -1688,6 +1690,7 @@ pub struct Carried {
     pub agent_pid: Option<u32>,
     pub agent_argv: Option<Vec<String>>,
     pub agent_session: Option<crate::core::cli_agent::AgentSessionState>,
+    pub session_of: SessionOf,
     /// The modes the ring dropped off its front, as bytes that switch them
     /// back on. A program sets them once at startup, so after an `exec` a
     /// long-running TUI would otherwise lose its alternate screen, mouse, 2031
@@ -2143,6 +2146,7 @@ impl DaemonPane {
                 agent_pid: None,
                 agent_process: None,
                 agent_session: None,
+                session_of: SessionOf::default(),
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
                 asks: AgentAsks::default(),
@@ -2349,6 +2353,7 @@ impl DaemonPane {
             agent_pid: st.agent_pid,
             agent_argv: st.agent_argv.clone(),
             agent_session: subagent_wait::to_hand_over(&st),
+            session_of: st.session_of,
             head_modes: st.ring.head_modes.restore_bytes(),
         }))
     }
@@ -2444,6 +2449,7 @@ impl DaemonPane {
                 // Not carried: the agent's next report says it again.
                 agent_process: None,
                 agent_session: carried.agent_session,
+                session_of: carried.session_of,
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
                 asks: AgentAsks::default(),
@@ -2515,6 +2521,7 @@ impl DaemonPane {
             agent_pid: None,
             agent_process: None,
             agent_session: None,
+            session_of: SessionOf::default(),
             agent_argv: None,
             agent_clock: AgentClock::default(),
             asks: AgentAsks::default(),
@@ -2833,6 +2840,9 @@ impl DaemonPane {
                             if !signals.shell.is_empty() {
                                 signals.aliases = crate::core::config::agent_detection_aliases();
                             }
+                            signals.front = agent
+                                .as_ref()
+                                .and_then(|agent| agent.as_ref().map(|agent| agent.pid));
                             let mut st = state.lock().unwrap();
                             let facts_before = may_change_facts.then(|| observed_facts(&st));
                             record_output(&mut st, bytes);
@@ -3503,6 +3513,7 @@ impl DaemonPane {
             return Ok(());
         }
         let before = observed_facts(&st);
+        let reporter = front.as_ref().and(hook).and_then(|hook| hook.agent_pid);
         // The pane can still have the kind of agent that ran before this one,
         // and what another kind reports is dropped as not about the pane.
         if front
@@ -3511,7 +3522,7 @@ impl DaemonPane {
         {
             apply_foreground_probe(&mut st, front);
         }
-        apply_agent_signals(&mut st, vec![event], hook, None);
+        apply_agent_signals(&mut st, vec![event], hook, reporter, None);
         let after = observed_facts(&st);
         drop(st);
         if !self.shutting_down.load(Ordering::SeqCst) && facts_changed(&before, &after) {
@@ -3557,6 +3568,25 @@ impl DaemonPane {
         }
         let interrupt = self.is_interrupt(bytes)?;
         self.input.write(bytes, interrupt, input::STALL)
+    }
+
+    /// [`Self::write_input`], but only if the pane's agent is in `session`, is
+    /// what has the terminal, and does not wait for the user. That is looked at
+    /// when the turn of this input has come, right before it is written, and
+    /// for empty input too.
+    pub fn write_input_to_session(&self, bytes: &[u8], session: &str) -> Result<(), NotWritten> {
+        let interrupt = self.is_interrupt(bytes).map_err(|error| NotWritten {
+            error,
+            untouched: true,
+        })?;
+        let (state, session) = (self.state.clone(), session.to_string());
+        let master = self.pty().map(|pty| pty.master.clone());
+        // Read here, since a file that does not answer must not hold up the
+        // thread that all of the pane's input goes through.
+        let aliases = crate::core::config::agent_detection_aliases();
+        let gate = move || is_for_session(&state, master.as_deref(), &aliases, &session);
+        self.input
+            .write_if(bytes, interrupt, input::STALL, Some(Box::new(gate)))
     }
 
     /// Queue `bytes` for the pane's input and return without waiting, for the
@@ -3649,6 +3679,10 @@ impl DaemonPane {
             session_id: Some(session.to_string()),
             ..Default::default()
         });
+        st.session_of = SessionOf {
+            pid: self.pty().and_then(|pty| pty.shell_pid),
+            over: false,
+        };
     }
 
     /// Poisons this pane's state lock the way a panic in an attach would
@@ -4537,6 +4571,102 @@ fn output_ready(_master: &(dyn MasterPty + Send)) -> Box<dyn Fn() + Send> {
     Box::new(|| {})
 }
 
+/// Whether input meant for the agent of `session`, and for nothing that it
+/// asks, is to go into the pane now. An error says why not.
+fn is_for_session(
+    state: &Mutex<PaneState>,
+    master: Option<&Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    aliases: &std::collections::HashMap<String, String>,
+    session: &str,
+) -> Result<(), String> {
+    use crate::core::cli_agent::AgentStatus;
+    let broken = || "a panic left it broken".to_string();
+    // Not held while the processes are looked at. A report that comes in the
+    // meantime with another session is caught below.
+    let of = state.lock().map_err(|_| broken())?.session_of;
+    // The state says what was in front when the pane last printed. An agent that
+    // has ended or was sent to the background since is still in it, and the shell
+    // would run the input. One that was started in its place, and has not said its
+    // session yet, is told by its process.
+    let front = master.and_then(|master| foreground_agent_with(master, aliases));
+    let front = front
+        .map(|front| front.filter(|front| of.pid.is_some_and(|pid| is_part_of(pid, front.pid))));
+    let st = state.lock().map_err(|_| broken())?;
+    if !st.alive {
+        return Err("it is not running".to_string());
+    }
+    let Some(agent) = &st.agent_session else {
+        return Err("no agent in it has said which session it is in".to_string());
+    };
+    if agent.session_id.as_deref() != Some(session) {
+        return Err("its agent is not in that session".to_string());
+    }
+    if st.session_of.over {
+        return Err("that session has ended".to_string());
+    }
+    if st.session_of != of {
+        return Err("another agent has just taken that session up".to_string());
+    }
+    if front.is_some_and(|front| front.is_none_or(|front| Some(front.agent) != st.agent)) {
+        return Err("the agent of that session has ended, or is not in the foreground".to_string());
+    }
+    if agent.status == AgentStatus::Waiting {
+        return Err("its agent waits for an answer from the user".to_string());
+    }
+    Ok(())
+}
+
+/// Whose session the pane's `agent_session` names. The id outlives the agent: it
+/// stays until something else is seen in front or another id is reported, and an
+/// agent that was started where the last one ended is not seen as something else.
+/// So this changes in the same hold of the state's lock as the id, and only with
+/// it, and input to a session goes by the two together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SessionOf {
+    /// The process that reported it, if that is known to be the pane's agent, or
+    /// else the one that led the group in front then. `None` if neither is known.
+    pub pid: Option<u32>,
+    /// It was reported to have ended.
+    pub over: bool,
+}
+
+impl SessionOf {
+    /// `event` was reported while the pane had `known` as the id. `reporter` is the
+    /// process that the report names, if that is the agent in front, and `front`
+    /// what was in front as far as is known.
+    ///
+    /// A report can be a late one, of an agent that has ended, and what is in front
+    /// by now is another. So one without a `reporter` leaves whose the session is as
+    /// it is, unless a session begins with it or is the first that the pane hears of.
+    fn reported(
+        &mut self,
+        event: &crate::core::cli_agent::AgentEvent,
+        known: Option<&str>,
+        reporter: Option<u32>,
+        front: Option<u32>,
+    ) {
+        use crate::core::cli_agent::AgentEventKind;
+        if let Some(id) = event.session_id.as_deref() {
+            let same = known == Some(id);
+            let begins = matches!(
+                event.kind,
+                AgentEventKind::SessionStart | AgentEventKind::PromptSubmit
+            );
+            let pid = reporter
+                .or(self.pid.filter(|_| same))
+                .or(front.filter(|_| begins || known.is_none()));
+            self.over &= same && pid == self.pid && !begins;
+            self.pid = pid;
+        }
+        // Whoever says so: at worst nothing is sent until the next turn begins.
+        self.over |= matches!(
+            event.kind,
+            AgentEventKind::SessionEnd | AgentEventKind::SessionShutdown
+        );
+    }
+}
+
 /// Everything a client needs to rebuild the pane's screen and status, in the
 /// order it has to be applied.
 ///
@@ -4947,7 +5077,13 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
             },
         );
     }
-    apply_agent_signals(st, signals.agent_events, None, signals.notification);
+    apply_agent_signals(
+        st,
+        signals.agent_events,
+        None,
+        signals.front,
+        signals.notification,
+    );
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -5055,11 +5191,14 @@ fn expire_stale_agent(st: &mut PaneState, now: std::time::Instant) {
 }
 
 /// `hook` is all of the one report that `events` then holds, when it did not come
-/// through the terminal, which gets less of it.
+/// through the terminal, which gets less of it. `front` is the agent found in front
+/// of the pane when they came, if one was looked for: with a `hook`, the one that it
+/// names.
 fn apply_agent_signals(
     st: &mut PaneState,
     events: Vec<crate::core::cli_agent::AgentEvent>,
     hook: Option<&crate::core::agent_hook_route::HookPayload>,
+    front: Option<u32>,
     notification: Option<String>,
 ) {
     use crate::core::cli_agent::{AgentEventKind, AgentSessionState, AgentStatus};
@@ -5127,6 +5266,7 @@ fn apply_agent_signals(
             .agent_session
             .get_or_insert_with(AgentSessionState::default);
         let was = sess.status;
+        let known = sess.session_id.clone();
         // A turn the user ended is nothing to announce, whoever says that it
         // is over. When the agent does, a call that ends after that is a late
         // report, and not a sign that the turn goes on.
@@ -5136,6 +5276,12 @@ fn apply_agent_signals(
         }
         let asks = (sess.message.clone(), sess.prompt.clone());
         sess.apply_event(event);
+        st.session_of.reported(
+            event,
+            known.as_deref(),
+            front.filter(|_| hook.is_some()),
+            front.or(st.agent_pid),
+        );
         if event.kind == AgentEventKind::ToolComplete
             && request == Request::Open
             && was == AgentStatus::Waiting
@@ -5387,6 +5533,7 @@ fn apply_agent(
     }
     if st.agent_session.is_some() {
         st.agent_session = None;
+        st.session_of = SessionOf::default();
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = None;
         notify(st, DaemonMsg::AgentStatus(None));
@@ -5423,6 +5570,10 @@ fn seed_resumed_session(st: &mut PaneState) {
         .get_or_insert_with(crate::core::cli_agent::AgentSessionState::default);
     sess.session_id = Some(id);
     sess.launch_argv.get_or_insert(argv);
+    st.session_of = SessionOf {
+        pid: st.agent_pid,
+        over: false,
+    };
     notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
 }
 
@@ -5570,9 +5721,18 @@ fn foreground_remote_context(
     None
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn foreground_agent(
     master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+) -> Option<Option<ForegroundAgentProbe>> {
+    foreground_agent_with(master, &crate::core::config::agent_detection_aliases())
+}
+
+/// [`foreground_agent`], with the configured names of agents at hand: it asks the
+/// system, and no file of the user's.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn foreground_agent_with(
+    master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    aliases: &std::collections::HashMap<String, String>,
 ) -> Option<Option<ForegroundAgentProbe>> {
     let detect = || {
         let pid = master
@@ -5580,10 +5740,7 @@ fn foreground_agent(
             .ok()
             .and_then(|m| m.as_ref().and_then(|m| m.process_group_leader()))?;
         let argv = crate::daemon::remote::foreground_argv(pid)?;
-        let agent = crate::core::cli_agent::CLIAgent::detect_from_argv_with(
-            &argv,
-            &crate::core::config::agent_detection_aliases(),
-        )?;
+        let agent = crate::core::cli_agent::CLIAgent::detect_from_argv_with(&argv, aliases)?;
         u32::try_from(pid)
             .ok()
             .map(|pid| ForegroundAgentProbe { pid, agent, argv })
@@ -5592,8 +5749,9 @@ fn foreground_agent(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn foreground_agent(
+fn foreground_agent_with(
     _master: &Mutex<Option<Box<dyn MasterPty + Send>>>,
+    _aliases: &std::collections::HashMap<String, String>,
 ) -> Option<Option<ForegroundAgentProbe>> {
     None
 }
@@ -5628,6 +5786,18 @@ fn front_of_agent(
                 && !own.is_some_and(|own| own != pid && is_in_group(own, front.pid))
                 && has_the_terminal(pid)))
     .then_some(front)
+}
+
+/// Whether `pid` is the program in front, which `leader` leads, or was started by
+/// it. Not one that is gone.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_part_of(pid: u32, leader: u32) -> bool {
+    crate::daemon::procinfo::is_in_group(pid, leader)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn is_part_of(_pid: u32, _leader: u32) -> bool {
+    true
 }
 
 /// Without process groups there is no telling: the first agent to report is the
@@ -5671,6 +5841,9 @@ struct SniffSignals {
     shell: Vec<ShellState>,
     agent_events: Vec<crate::core::cli_agent::AgentEvent>,
     notification: Option<String>,
+    /// The agent that led the group in front after this read, if that was looked
+    /// up for it: whom `agent_events` are from, as far as can be told.
+    front: Option<u32>,
     /// What the user calls their agents, to read `shell` by. From the config
     /// file, so it is looked up before the pane's state is locked.
     #[cfg(windows)]
@@ -6555,6 +6728,373 @@ mod tests {
             .unwrap();
         let sessions = crate::daemon::agent_sessions::AgentSessionRegistry::new(store.clone(), 60);
         (dir, store, sessions)
+    }
+
+    /// A pane in which `script` runs under bash, without the terminal's echo, once
+    /// an agent that calls itself Claude has the terminal.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn pane_of_claude(id: u64, script: &str) -> Arc<DaemonPane> {
+        let pane = DaemonPane::spawn(
+            id,
+            Some(PathBuf::from("/")),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: "bash".into(),
+                args: vec!["-c".into(), format!("stty -echo; {script}")],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn pane");
+        claude_in_front(&pane, None);
+        pane
+    }
+
+    /// The process of the agent in front, once there is one other than `before`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn claude_in_front(pane: &DaemonPane, before: Option<u32>) -> u32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(front) = front_of(pane)
+                && front.agent == crate::core::cli_agent::CLIAgent::Claude
+                && Some(front.pid) != before
+            {
+                return front.pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never came up"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn front_of(pane: &DaemonPane) -> Option<ForegroundAgentProbe> {
+        foreground_agent(&pane.pty().expect("a pty").master).flatten()
+    }
+
+    /// A hook of the agent `pid` reports `event`. The hook runs on when its agent
+    /// has ended.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn claude_reports(pane: &DaemonPane, pid: u32, event: &str, session: Option<&str>) {
+        let mut body = serde_json::json!({
+            "v": 1, "agent": "claude", "event": event, "cwd": "/", "agent_pid": pid,
+        });
+        if let Some(session) = session {
+            body["session_id"] = session.into();
+        }
+        let hook = pane.pty().and_then(|pty| pty.shell_pid).expect("a shell");
+        pane.report_agent_event_routed(hook, &body.to_string(), None)
+            .expect("the report is taken");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[track_caller]
+    fn withheld(pane: &DaemonPane, bytes: &[u8], session: &str, because: &str) {
+        let why = pane
+            .write_input_to_session(bytes, session)
+            .expect_err("nothing goes in");
+        assert!(
+            why.untouched && why.error.to_string().contains(because),
+            "{why:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_goes_to_its_agent_and_to_no_question_of_it() {
+        let pane = pane_of_claude(91_120, "exec -a claude cat");
+        let agent = claude_in_front(&pane, None);
+        withheld(&pane, b"text\n", "one", "no agent");
+        claude_reports(&pane, agent, "session-start", None);
+        withheld(&pane, b"text\n", "one", "not in that session");
+
+        for event in ["session-start", "prompt-submit", "stop"] {
+            claude_reports(&pane, agent, event, Some("one"));
+            let sent = pane.write_input_to_session(b"text\n", "one");
+            assert!(sent.is_ok(), "after {event}: {sent:?}");
+            withheld(&pane, b"text\n", "two", "not in that session");
+            withheld(&pane, b"", "two", "not in that session");
+        }
+        claude_reports(&pane, agent, "permission-request", Some("one"));
+        withheld(&pane, b"text\n", "one", "waits for an answer");
+        withheld(&pane, b"\r", "one", "waits for an answer");
+
+        claude_reports(&pane, agent, "session-end", Some("one"));
+        withheld(&pane, b"text\n", "one", "that session has ended");
+        // A report from before the end that was overtaken by it.
+        claude_reports(&pane, agent, "stop", Some("one"));
+        withheld(&pane, b"text\n", "one", "that session has ended");
+        claude_reports(&pane, agent, "session-start", Some("one"));
+        pane.write_input_to_session(b"text\n", "one")
+            .expect("it was taken up again");
+        pane.kill();
+        withheld(&pane, b"text\n", "one", "");
+    }
+
+    /// The pane's state still has the agent then: nothing was printed since.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_does_not_go_to_the_shell_its_agent_was_started_from() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let end = dir.path().join("end");
+        let script = format!(
+            "set -m; (exec -a claude bash -c 'until [ -e {0} ]; do sleep 0.05; done'); exec cat",
+            end.display()
+        );
+        let pane = pane_of_claude(91_121, &script);
+        claude_reports(&pane, claude_in_front(&pane, None), "stop", Some("one"));
+        pane.write_input_to_session(b"text", "one")
+            .expect("its agent runs");
+        std::fs::write(&end, "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while front_of(&pane).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent never ended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            pane.state.lock().unwrap().agent_session.is_some(),
+            "PRECONDITION: the pane has seen that the agent ended"
+        );
+        withheld(&pane, b"text\n", "one", "has ended");
+        pane.kill();
+    }
+
+    /// An agent that was started where the last one ended names its session only
+    /// after a while, and until then the pane has the one before.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_does_not_go_to_the_agent_that_came_after_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let end = dir.path().join("end");
+        let script = format!(
+            "set -m; (exec -a claude bash -c 'until [ -e {0} ]; do sleep 0.05; done'); \
+             (exec -a claude bash -c 'echo hi; cat; :')",
+            end.display()
+        );
+        let pane = pane_of_claude(91_122, &script);
+        let first = claude_in_front(&pane, None);
+        claude_reports(&pane, first, "stop", Some("one"));
+        std::fs::write(&end, "").unwrap();
+        let second = claude_in_front(&pane, Some(first));
+        withheld(&pane, b"text\n", "one", "has ended");
+        // It says something, but not which session it is in.
+        claude_reports(&pane, second, "stop", None);
+        withheld(&pane, b"text\n", "one", "has ended");
+        // And a report of the first one comes only now that the pane has seen the
+        // second.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while pane.state.lock().unwrap().agent_pid != Some(second) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pane never saw the second one"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        claude_reports(&pane, first, "stop", Some("one"));
+        withheld(&pane, b"text\n", "one", "has ended");
+
+        claude_reports(&pane, second, "stop", Some("two"));
+        withheld(&pane, b"text\n", "one", "not in that session");
+        pane.write_input_to_session(b"text\n", "two")
+            .expect("it has said so");
+
+        // It takes up the session of the first one. What that one still says does not
+        // take it back, also as long as the pane has not seen the change.
+        claude_reports(&pane, second, "session-start", Some("one"));
+        pane.state.lock().unwrap().agent_pid = Some(first);
+        claude_reports(&pane, first, "stop", Some("one"));
+        pane.write_input_to_session(b"text\n", "one")
+            .expect("it is the session of the second one now");
+        pane.kill();
+    }
+
+    /// What an agent reports through the terminal does not say which process it
+    /// is. It is whoever has the terminal then.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_session_reported_through_the_terminal_is_that_of_the_agent_in_front() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let end = dir.path().join("end");
+        let sentinel = crate::core::cli_agent::AGENT_EVENT_SENTINEL;
+        let event = r#"{"v":1,"agent":"claude","event":"stop","session_id":"one"}"#;
+        std::fs::write(
+            dir.path().join("report"),
+            format!("\x1b]777;notify;{sentinel};{event}\x07"),
+        )
+        .unwrap();
+        let script = format!(
+            "set -m; (exec -a claude bash -c 'cat {0}/report; \
+             until [ -e {0}/end ]; do sleep 0.05; done'); (exec -a claude bash -c \
+             'until [ -e {0}/late ]; do sleep 0.05; done; cat {0}/report; cat; :')",
+            dir.path().display()
+        );
+        let pane = pane_of_claude(91_123, &script);
+        let first = claude_in_front(&pane, None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while pane.state.lock().unwrap().agent_session.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the report never came"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pane.write_input_to_session(b"text", "one")
+            .expect("the agent in front");
+        std::fs::write(&end, "").unwrap();
+        claude_in_front(&pane, Some(first));
+        withheld(&pane, b"text\n", "one", "has ended");
+        // As if the one before had said it, and it was read only now.
+        let seen = pane.state.lock().unwrap().agent_clock.generation;
+        std::fs::write(dir.path().join("late"), "").unwrap();
+        while pane.state.lock().unwrap().agent_clock.generation == seen {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the late report never came"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        withheld(&pane, b"text\n", "one", "has ended");
+        pane.kill();
+    }
+
+    /// An agent under a script that waits for it is what the user talks to, and
+    /// not the script that leads the group in front.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn input_to_a_session_goes_to_an_agent_that_a_script_started() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let started = dir.path().join("started");
+        let script = format!(
+            "exec -a claude bash -c 'exec 3<&0; sleep 600 <&3 & \
+             echo $! > {0}.new; mv {0}.new {0}; wait'",
+            started.display()
+        );
+        let pane = pane_of_claude(91_124, &script);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "nothing was started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let child = std::fs::read_to_string(&started).unwrap();
+        let child = child.trim().parse().expect("a pid");
+        assert_ne!(child, claude_in_front(&pane, None));
+        claude_reports(&pane, child, "stop", Some("one"));
+        {
+            let st = pane.state.lock().unwrap();
+            assert_eq!(st.agent_process, Some(child), "taken for the one in front");
+            assert_eq!(st.session_of.pid, Some(child));
+        }
+        pane.write_input_to_session(b"text\n", "one")
+            .expect("the one that reported still runs");
+        pane.kill();
+    }
+
+    #[test]
+    fn a_late_report_moves_no_session_to_the_agent_in_front_by_then() {
+        use crate::core::cli_agent::AgentEventKind::{
+            PromptSubmit, SessionEnd, SessionStart, Stop,
+        };
+        let of = |pid, over| SessionOf { pid, over };
+        let (first, second, unknown) = (of(Some(11), false), of(Some(12), false), of(None, false));
+        let ended = of(Some(11), true);
+        let (one, two) = (Some("one"), Some("two"));
+        // Whose the session "one" is, the report, the session it names, the process
+        // it is known to be from, what is in front, and whose the session is then.
+        for (before, kind, id, reporter, front, after) in [
+            (first, Stop, one, Some(12), Some(12), second),
+            (first, Stop, two, Some(12), Some(12), second),
+            (ended, Stop, one, Some(12), Some(12), second),
+            // From nobody that is known.
+            (first, Stop, one, None, Some(12), first),
+            (first, SessionStart, one, None, Some(12), first),
+            (first, Stop, None, None, Some(12), first),
+            (first, Stop, two, None, Some(12), unknown),
+            (first, SessionStart, two, None, Some(12), second),
+            (first, PromptSubmit, two, None, Some(12), second),
+            (first, PromptSubmit, two, None, None, unknown),
+            (unknown, Stop, one, None, Some(12), unknown),
+            (unknown, PromptSubmit, one, None, Some(12), second),
+            // The end, and what comes after it.
+            (first, SessionEnd, one, Some(11), Some(11), ended),
+            (first, SessionEnd, one, None, Some(12), ended),
+            (first, SessionEnd, None, None, Some(11), ended),
+            (ended, Stop, one, Some(11), Some(11), ended),
+            (ended, Stop, one, None, Some(12), ended),
+            (ended, Stop, None, None, Some(11), ended),
+            (ended, SessionStart, one, Some(11), Some(11), first),
+            (ended, PromptSubmit, one, None, Some(11), first),
+            (ended, Stop, two, Some(11), Some(11), first),
+        ] {
+            let event = crate::core::cli_agent::AgentEvent {
+                agent: None,
+                kind,
+                session_id: id.map(String::from),
+                message: None,
+                cwd: None,
+                source: None,
+                readout: Default::default(),
+                prompt: None,
+                interrupted: false,
+            };
+            let mut kept = before;
+            kept.reported(&event, one, reporter, front);
+            assert_eq!(
+                kept, after,
+                "{before:?}: {event:?}, {reporter:?}, {front:?}"
+            );
+        }
+        // The first session that the pane hears of.
+        let mut kept = SessionOf::default();
+        let heard = crate::core::cli_agent::parse_agent_event_body(
+            br#"{"v":1,"agent":"claude","event":"stop","session_id":"one"}"#,
+        );
+        kept.reported(&heard.expect("a report"), None, None, Some(12));
+        assert_eq!(kept, second);
+    }
+
+    /// The process of the agent before must not stand in the way of the next one,
+    /// whose session the pane knows before its first report.
+    #[test]
+    fn a_resumed_session_is_that_of_the_agent_that_resumed_it() {
+        use crate::core::cli_agent::CLIAgent;
+        let probe = |pid, agent, argv: &str| {
+            Some(ForegroundAgentProbe {
+                pid,
+                agent,
+                argv: argv.split(' ').map(String::from).collect(),
+            })
+        };
+        let mut st = test_state(true);
+        apply_foreground_probe(&mut st, probe(11, CLIAgent::Claude, "claude"));
+        let mut sniffer = OscSniffer::new();
+        let sentinel = crate::core::cli_agent::AGENT_EVENT_SENTINEL;
+        let end = format!(
+            "\x1b]777;notify;{sentinel};{}\x07",
+            r#"{"v":1,"agent":"claude","event":"session-end","session_id":"one"}"#
+        );
+        apply_signals(&mut st, sniffer.feed(end.as_bytes()));
+        let ended = SessionOf {
+            pid: Some(11),
+            over: true,
+        };
+        assert_eq!(st.session_of, ended);
+        apply_foreground_probe(&mut st, None);
+        assert_eq!(st.session_of, SessionOf::default());
+        apply_foreground_probe(&mut st, probe(12, CLIAgent::Codex, "codex resume 0199a1b2"));
+        let resumed = SessionOf {
+            pid: Some(12),
+            over: false,
+        };
+        assert_eq!(st.session_of, resumed);
     }
 
     #[test]
@@ -8424,6 +8964,7 @@ mod tests {
             agent_pid: None,
             agent_process: None,
             agent_session: None,
+            session_of: SessionOf::default(),
             agent_argv: None,
             agent_clock: AgentClock::default(),
             asks: AgentAsks::default(),
@@ -8625,6 +9166,7 @@ mod tests {
             }],
             None,
             None,
+            None,
         );
         assert_ne!(st.agent_clock.generation, before);
         assert!(st.agent_clock.last_event.is_some());
@@ -8657,6 +9199,7 @@ mod tests {
                 event(AgentEventKind::PromptSubmit),
                 event(AgentEventKind::Stop),
             ],
+            None,
             None,
             None,
         );

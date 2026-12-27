@@ -37,7 +37,15 @@ pub enum Outcome {
     Exit(i32, Report),
     /// A semantic usage error (exit 2), printed to stderr like a clap error.
     Usage(String),
+    /// A `send --if-session` that failed with nothing sent, and why
+    /// ([`NOTHING_SENT`]).
+    NotSent(String),
 }
+
+/// What `send --if-session` exits with when it has sent nothing. A code of its
+/// own, since after a 1 some of the text may have gone in, and a caller that
+/// repeats the call would send it twice.
+pub const NOTHING_SENT: u8 = 3;
 
 pub const EXIT_CODE_UNKNOWN: &str = "the command exited but its real exit code could not be determined — exiting 1 as a \
      stand-in, not as the command's own code";
@@ -651,6 +659,22 @@ fn pane_split(args: SplitArgs, ctx: &Context, backend: &mut dyn Backend) -> Resu
 }
 
 fn send(args: SendArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+    let if_session = args.if_session.is_some();
+    let mut begun = false;
+    match send_unless_withheld(args, ctx, backend, &mut begun) {
+        Err(why) if if_session && !begun => Ok(Outcome::NotSent(format!("{why:#}"))),
+        outcome => outcome,
+    }
+}
+
+/// [`send`], but for the exit code of an `--if-session`. `begun` is set once
+/// something has gone into the pane, or may have.
+fn send_unless_withheld(
+    args: SendArgs,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+    begun: &mut bool,
+) -> Result<Outcome> {
     // The first argument is a pane, or text for this one when it stands alone.
     // Blank, it is neither for certain: `send "$PANE" --key C-c` with the
     // variable unset would press the key here. Refused by hand rather than in
@@ -710,6 +734,7 @@ fn send(args: SendArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
             &args,
             pressed,
             backend,
+            begun,
         );
     }
 
@@ -772,7 +797,7 @@ fn send(args: SendArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outc
         Some(text) => Payload::Typed(text.to_string()),
         None => Payload::None,
     };
-    deliver(pane, payload, &args, pressed, backend)
+    deliver(pane, payload, &args, pressed, backend, begun)
 }
 
 /// What `send` has to put in front of the keys.
@@ -795,6 +820,7 @@ fn deliver(
     args: &SendArgs,
     pressed: Vec<crate::keys::Key>,
     backend: &mut dyn Backend,
+    begun: &mut bool,
 ) -> Result<Outcome> {
     const KEY_GAP: Duration = Duration::from_millis(200);
 
@@ -823,11 +849,27 @@ fn deliver(
         bytes.to_vec()
     };
 
+    let mut put = |backend: &mut dyn Backend, input: Vec<u8>| {
+        let withheld = match &args.if_session {
+            None => backend.send_input(pane, input).map(|()| None),
+            Some(session) => backend.send_input_to_session(pane, input, session),
+        };
+        match withheld {
+            Ok(Some(why)) if *begun => {
+                bail!("what comes first in this call went in, and the rest did not: {why}")
+            }
+            Ok(Some(why)) => bail!(why),
+            sent => {
+                *begun = true;
+                sent.map(|_| ())
+            }
+        }
+    };
     let mut already_wrote = false;
     // With nothing to send at all, sending that still finds out whether there
     // is such a pane.
     if !wire.is_empty() || pressed.is_empty() {
-        backend.send_input(pane, wire)?;
+        put(backend, wire)?;
         already_wrote = true;
     }
     // Only once the text has gone: a pane that is not there has no mode either,
@@ -852,7 +894,7 @@ fn deliver(
         if already_wrote {
             std::thread::sleep(KEY_GAP);
         }
-        backend.send_input(pane, key.bytes.clone())?;
+        put(backend, key.bytes.clone())?;
         already_wrote = true;
     }
     report(
@@ -2927,6 +2969,7 @@ mod tests {
             Outcome::Report(r) => r.human,
             Outcome::Exit(code, _) => panic!("expected a report, got exit {code}"),
             Outcome::Usage(message) => panic!("expected a report, got usage: {message}"),
+            Outcome::NotSent(why) => panic!("expected a report, got nothing sent: {why}"),
         }
     }
 
@@ -2935,6 +2978,7 @@ mod tests {
             Outcome::Report(r) => r.json,
             Outcome::Exit(code, _) => panic!("expected a report, got exit {code}"),
             Outcome::Usage(message) => panic!("expected a report, got usage: {message}"),
+            Outcome::NotSent(why) => panic!("expected a report, got nothing sent: {why}"),
         }
     }
 
@@ -5566,6 +5610,7 @@ mod tests {
             Outcome::Usage(message) => {
                 panic!("diagnosis unexpectedly was a usage error: {message}")
             }
+            Outcome::NotSent(why) => panic!("diagnosis unexpectedly sent nothing: {why}"),
         };
         assert!(report.human.contains("Claude Code is running"));
         assert!(report.human.contains("hooks are outdated"));
@@ -6392,6 +6437,70 @@ mod tests {
             &mut backend,
         );
         assert_eq!(backend.sent, vec![(3, b"x".to_vec())]);
+    }
+
+    fn sent_to_session(
+        answers: impl IntoIterator<Item = Result<Option<String>>>,
+        more: &[&str],
+    ) -> (Result<Outcome>, MockBackend) {
+        let mut backend = mock();
+        backend.procs_reply = procs_with_paste_mode(Some(true));
+        backend.to_session.extend(answers);
+        let args = [
+            &["tty7", "send", "%1", "text", "--if-session", "s-1"][..],
+            more,
+        ];
+        let outcome = execute(cli(&args.concat()), &Context::default(), &mut backend);
+        (outcome, backend)
+    }
+
+    #[test]
+    fn send_if_session_asks_for_the_session_with_each_thing_it_sends() {
+        let (outcome, backend) = sent_to_session([], &["--paste", "--enter"]);
+        assert_eq!(json_of(outcome.unwrap())["bracketed"], true);
+        assert_eq!(backend.sessions_asked, ["s-1", "s-1"]);
+        assert_eq!(
+            backend.sent,
+            [(1, b"\x1b[200~text\x1b[201~".to_vec()), (1, b"\r".to_vec())]
+        );
+
+        let (_, backend) = sent_to_session([], &[]);
+        assert_eq!(backend.sent.len(), 1);
+        let mut backend = mock();
+        run_cli(
+            &["tty7", "send", "%1", "text", "--enter"],
+            &Context::default(),
+            &mut backend,
+        );
+        assert!(backend.sessions_asked.is_empty(), "nobody asked for it");
+    }
+
+    #[test]
+    fn send_if_session_tells_nothing_sent_from_sent_in_part() {
+        let no = || Ok(Some("its agent waits".to_string()));
+
+        let (outcome, backend) = sent_to_session([no()], &["--enter"]);
+        let Ok(Outcome::NotSent(why)) = outcome else {
+            panic!("nothing went in: {outcome:?}");
+        };
+        assert_eq!(why, "its agent waits");
+        assert_eq!(backend.sessions_asked.len(), 1, "it stops there");
+
+        // The text is in, so this is no case for a second try.
+        let (outcome, backend) = sent_to_session([Ok(None), no()], &["--enter"]);
+        let why = format!("{:#}", outcome.expect_err("sent in part"));
+        assert!(why.contains("its agent waits"), "{why}");
+        assert_eq!(backend.sent, [(1, b"text".to_vec())]);
+
+        // Nor is a text of which some may have gone in.
+        let (outcome, _) = sent_to_session([Err(anyhow!("1 of 4 bytes went in"))], &[]);
+        assert!(outcome.is_err(), "{outcome:?}");
+
+        // What fails before anything is sent has sent nothing either.
+        let mut backend = mock();
+        let nothing = ["tty7", "send", "%3x", "--key", "up", "--if-session", "s-1"];
+        let outcome = execute(cli(&nothing), &Context::default(), &mut backend);
+        assert!(matches!(outcome, Ok(Outcome::NotSent(_))), "{outcome:?}");
     }
 
     /// `docs/cli/programs.mdx` promises these 200 ms to the program in the pane,

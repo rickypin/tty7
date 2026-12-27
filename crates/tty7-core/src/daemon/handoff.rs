@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::pane::Carried;
+use crate::daemon::pane::{Carried, SessionOf};
 use crate::daemon::protocol::{WinSize, path_bytes, path_from, path_text};
 
 /// The flag that tells a starting daemon it is the far side of a handoff. Its
@@ -137,6 +137,8 @@ struct PaneRecord {
     agent_argv: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::core::newer::or_none")]
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
+    #[serde(default, deserialize_with = "crate::core::newer::or_none")]
+    session_of: Option<SessionOf>,
     #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
@@ -360,6 +362,7 @@ pub fn stage(panes: &[Carried]) -> std::io::Result<Staged> {
             agent_pid: pane.agent_pid,
             agent_argv: pane.agent_argv.clone(),
             agent_session: pane.agent_session.clone(),
+            session_of: Some(pane.session_of),
             head_modes: pane.head_modes.clone(),
             ring_len: encoded.len() as u32,
         });
@@ -554,6 +557,14 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             agent_pid: record.agent_pid,
             agent_argv: record.agent_argv,
             agent_session: record.agent_session,
+            // An older image does not say whose the session is. What it last saw in
+            // front is, unless another agent of that kind was started right where
+            // the last one ended and has not named its own session since. To go by
+            // no process would hold up the input to every session that is idle.
+            session_of: record.session_of.unwrap_or(SessionOf {
+                pid: record.agent_pid,
+                over: false,
+            }),
             head_modes: record.head_modes,
         });
     }
@@ -600,6 +611,7 @@ mod tests {
             agent_pid: None,
             agent_argv: None,
             agent_session: None,
+            session_of: SessionOf::default(),
             head_modes: None,
         }
     }
@@ -853,6 +865,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The next image cannot find out whose session it was handed.
+    #[test]
+    fn a_handed_off_session_keeps_the_process_it_belongs_to() {
+        let mut pane = carried(7, 31, b"");
+        pane.agent_pid = Some(5151);
+        for session_of in [
+            SessionOf::default(),
+            SessionOf {
+                pid: Some(6161),
+                over: false,
+            },
+            SessionOf {
+                pid: Some(5151),
+                over: true,
+            },
+        ] {
+            pane.session_of = session_of;
+            let adopted = cross(std::slice::from_ref(&pane), 8);
+            assert_eq!(adopted.panes[0].session_of, session_of);
+        }
+        let adopted = cross_as(std::slice::from_ref(&pane), |manifest| {
+            let record = manifest["panes"][0].as_object_mut().unwrap();
+            record
+                .remove("session_of")
+                .expect("what an older one lacks");
+        });
+        assert_eq!(adopted.panes[0].session_of.pid, Some(5151));
     }
 
     #[test]

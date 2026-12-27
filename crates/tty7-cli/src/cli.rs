@@ -350,6 +350,20 @@ pub struct SendArgs {
                 arrive as text rather than each running on its own"
     )]
     pub paste: bool,
+
+    // For a program that found the pane by its session a moment ago. By now the
+    // agent may have ended, and its shell would run the text; or it may have
+    // asked something, and Enter would answer that. Only the server can look right
+    // before it types.
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = given,
+        help = "Send only while the agent in the pane is in the session with this id (see \
+                `tty7 agents --json`) and does not wait for an answer. Exits 3 if nothing \
+                was sent, and 1 if some of it was, or may have been"
+    )]
+    pub if_session: Option<String>,
 }
 
 /// One resting place a `wait` can end on. Three ontologies meet here, which is
@@ -1900,6 +1914,7 @@ mod blank_tests {
         "worktree new --ws ?",
         "worktree new --from ?",
         "worktree rm ?",
+        "send %1 text --if-session ?",
         "agent-session start --agent claude --parent ?",
         "agent-session start --agent claude --session ?",
         "agent-session start --agent claude --workspace ?",

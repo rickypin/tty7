@@ -11,8 +11,8 @@ export TTY7_CONFIG_DIR=/the/config/directory/of/the/server
 unset TTY7_CONTROL_SOCK TTY7_PANE TTY7_WS
 
 tty7 agents --json                                 # which pane, and is it free to take a message
-tty7 send %83 --key C-s --json                     # a key first, if the agent needs one
-printf %s "$MESSAGE" | tty7 send %83 --stdin --paste --enter --json
+tty7 send %83 --if-session "$ID" --key C-s --json  # a key first, if the agent needs one
+printf %s "$MESSAGE" | tty7 send %83 --if-session "$ID" --stdin --paste --enter --json
 ```
 
 This page says what such a program can rely on, and tests that run the real
@@ -77,6 +77,40 @@ started anew, the number can belong to another pane.
 
 ## Sending
 
+### Only to that session
+
+Between your look at the list and your `send`, the agent can have ended, and the
+shell it was started from would run your message as a command. Or it can have
+asked something, and your Enter would answer that. `--if-session ID` leaves the
+look to the server, which takes it right before it types: once for the text, and
+once more for each key after it. It types only if
+
+- `ID` is what `tty7 agents` gives as the `session_id` of this pane;
+- the session has not ended, and its status is not `waiting`;
+- the agent that reported this session is what has the terminal at that moment.
+
+If one of these is not so before anything has gone in, nothing is sent and the
+call exits 3. If it comes to be so between the text and a key, the rest is not
+sent, and the call exits 1.
+
+What this does not cover:
+
+- The instant between the look and the typing. It is as short as the server can
+  make it, but it is not nothing. In a long text, only the first piece is typed
+  right after the look.
+- What the agent has not reported. It can show a question and say so only a
+  moment later.
+- What the agent itself has opened, an editor for one. That is not the agent, but
+  the session goes on, and the text goes there.
+- An agent behind another program that has the terminal: `ssh`, `tmux`, a
+  container. Nothing is sent to one, whatever the list says of it.
+- A pane of which the server cannot see what has the terminal: any on Windows,
+  and one that is itself an SSH connection of tty7. There it goes by the session
+  and the status alone.
+
+It takes a `tty7` and a server that know it. An older `tty7` refuses the option
+and exits 2, an older server makes the call exit 3, and neither sends anything.
+
 ### A key
 
 `--key` presses a key, such as `C-s` for Ctrl-S. The
@@ -127,11 +161,13 @@ With `--json`, one JSON object, only when the call succeeded:
 | `0` | The list is on stdout. | The terminal of the pane has taken all of it. |
 | `1` | There is no server, or it gave no proper answer. | It failed: there is no such pane, or no longer; there is no server; the address is not one; the call names neither a text nor a key; the text to paste is empty; or **only part of the text went in**. |
 | `2` | The call itself is wrong: an unknown option. | The call itself is wrong, and nothing was sent: an unknown option or key, a text after the address next to `--stdin`, an address that is empty or blank. |
+| `3` | | Only with `--if-session`: it failed, and **nothing was sent**. The session is not there or waits for an answer, or it is one of the reasons for a `1`. |
 
 If a call fails, nothing is on stdout, also with `--json`, and the reason is on
 stderr.
 
-**A `send` that exits 1 may have sent something.** A program that stops reading
+**A `send` that exits 1 may have sent something.** With `--if-session` it has, or
+cannot rule it out; without, a `1` can be either. A program that stops reading
 its input stops taking it at some point, and after five seconds without progress
 `send` gives up:
 
@@ -151,9 +187,8 @@ first. Look at the pane, or have a person look.
   record of the session will tell.
 - **That nothing happens between two calls.** A person can type into the pane at
   any time, also between your key and your text, or between the text and its
-  Enter. The agent can ask a question right after you saw it `done`. It can also
-  have ended: then your message goes to the shell it was started from, and Enter
-  runs it as a command.
+  Enter. Without `--if-session`, the agent can also have asked a question right
+  after you saw it `done`, or have ended.
 - **That the status is what the agent is at.** It can lag behind the screen, and
   an agent that has ended can stay in the list for a while. Some of it is what
   tty7 concludes: a turn can count as `done` after Esc or Ctrl-C if the agent

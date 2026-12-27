@@ -281,6 +281,11 @@ fn main() {
         ),
         #[cfg(unix)]
         (
+            "contract_send_if_session_sends_to_that_session_alone",
+            contract_send_if_session_sends_to_that_session_alone,
+        ),
+        #[cfg(unix)]
+        (
             "contract_send_fails_when_the_text_goes_in_only_in_part",
             contract_send_fails_when_the_text_goes_in_only_in_part,
         ),
@@ -5527,10 +5532,21 @@ impl ContractAgent {
 
     /// All that the agent has read, once that ends with `last`.
     fn heard_up_to(&self, last: &[u8]) -> Vec<u8> {
+        self.heard_past(0, |heard| heard.ends_with(last), last)
+    }
+
+    /// All that the agent has read, once `last` is in what came after the first
+    /// `begun` bytes.
+    fn heard_up_to_after(&self, begun: usize, last: &[u8]) -> Vec<u8> {
+        let holds = |heard: &[u8]| heard.windows(last.len()).any(|part| part == last);
+        self.heard_past(begun, holds, last)
+    }
+
+    fn heard_past(&self, begun: usize, enough: impl Fn(&[u8]) -> bool, last: &[u8]) -> Vec<u8> {
         let deadline = Instant::now() + SETTLE_WITHIN;
         loop {
             let heard = std::fs::read(self.dir.path().join("heard")).unwrap_or_default();
-            if heard.ends_with(last) {
+            if heard.get(begun..).is_some_and(&enough) {
                 return heard;
             }
             assert!(
@@ -5776,6 +5792,106 @@ fn contract_send_presses_a_key_and_pastes_a_text(daemon: &Daemon) {
 }
 
 #[cfg(unix)]
+fn contract_send_if_session_sends_to_that_session_alone(daemon: &Daemon) {
+    let session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000011";
+    let next_session = "5d3a7c1e-0b52-4f0e-9a41-c1a0de000012";
+    let agent = ContractAgent::start(daemon);
+    let pane = agent.address();
+    agent.listen();
+    let paste = |session: &str, more: &[&str]| {
+        let args = ["send", &pane, "--if-session", session];
+        let text = ["--stdin", "--paste", "--enter", "--json"];
+        let args = [&args[..], &text, more].concat();
+        contract_call(daemon.dir.path(), &args, b"a text")
+    };
+    let nothing_sent = |out: Output| {
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty(), "no JSON of a failure: {out:?}");
+        assert!(out.stderr.starts_with(b"tty7: "), "{out:?}");
+    };
+    let report = |event: &str, status: &str, session: &str| {
+        agent.report(serde_json::json!({
+            "agent": "claude",
+            "event": event,
+            "session_id": session,
+        }));
+        let deadline = Instant::now() + SETTLE_WITHIN;
+        loop {
+            let list = contract_json(daemon, &["agents", "--json"], b"");
+            let agents = list["agents"].as_array().expect("`agents` is an array");
+            if agents.iter().any(|one| {
+                one["pane_id"] == agent.pane
+                    && one["state"]["session_id"] == session
+                    && one["state"]["status"] == status
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never {status}: {list}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    nothing_sent(paste(session, &[]));
+    for (event, status) in [
+        ("session-start", "idle"),
+        ("prompt-submit", "working"),
+        ("stop", "done"),
+    ] {
+        report(event, status, session);
+        nothing_sent(paste(next_session, &[]));
+    }
+    report("permission-request", "waiting", session);
+    nothing_sent(paste(session, &[]));
+    report("tool-complete", "working", session);
+    report("question-asked", "waiting", session);
+    nothing_sent(paste(session, &[]));
+    report("stop", "done", session);
+
+    // None of that has reached the agent, and this does.
+    agent.bracketed_paste(daemon, true);
+    let key = ["send", &pane, "--if-session", session, "--key", "C-s"];
+    contract_json(daemon, &[&key[..], &["--json"]].concat(), b"");
+    let out = paste(session, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(json["bracketed"], true, "{json}");
+    let heard = b"\x13\x1b[200~a text\x1b[201~\r";
+    assert_eq!(
+        String::from_utf8_lossy(&agent.heard_up_to(b"\r")),
+        String::from_utf8_lossy(heard),
+        "what the agent read"
+    );
+
+    // The server that takes over from this one knows the session as well.
+    tell_the_server(daemon, "restart");
+    let out = paste(session, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let heard = agent.heard_up_to_after(heard.len(), b"\x1b[201~\r").len();
+
+    // A question that comes up when the text is in gets no key as its answer,
+    // and that is no case of nothing sent. The call ends at the first key after
+    // the report, and has keys for longer than that takes.
+    let keys = ["--key", "up"].repeat(100);
+    let out = std::thread::scope(|scope| {
+        let sending = scope.spawn(|| paste(session, &keys));
+        agent.heard_up_to_after(heard, b"\x1b[201~");
+        report("permission-request", "waiting", session);
+        sending.join().expect("the call ran")
+    });
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "no JSON of a failure: {out:?}");
+    contract_json(daemon, &["send", &pane, "--key", "C-q", "--json"], b"");
+    let all = agent.heard_up_to(b"\x11");
+    assert!(!all[heard..].contains(&b'\r'), "the Enter came last");
+
+    // Another session in the same pane has nothing to do with the first.
+    report("session-start", "idle", next_session);
+    nothing_sent(paste(session, &[]));
+    daemon.run_ok(&["pane", "close", &pane]);
+    nothing_sent(paste(next_session, &[]));
+}
+
+#[cfg(unix)]
 fn contract_send_fails_when_the_text_goes_in_only_in_part(daemon: &Daemon) {
     let agent = ContractAgent::start(daemon);
     let pane = agent.address();
@@ -5835,6 +5951,12 @@ fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
         (2, server, &["send", &pane, "a text", "--stdin"]),
         (2, server, &["send", "", "--key", "C-s"]),
         (2, server, &["send", "", "--stdin", "--paste", "--enter"]),
+        (2, server, &["send", &pane, "a text", "--if-session", ""]),
+        (
+            2,
+            server,
+            &["send", &pane, "--key", "no-such-key", "--if-session", "s"],
+        ),
         // The pane is not there, or not any more.
         (1, server, &["send", "%999999", "--key", "C-s", "--json"]),
         (
@@ -5853,6 +5975,28 @@ fn contract_exit_codes_tell_a_wrong_call_from_a_failed_one(daemon: &Daemon) {
             1,
             no_server,
             &["send", &pane, "--stdin", "--paste", "--enter", "--json"],
+        ),
+        // Any of these is an answer of its own for a caller that names a session:
+        // nothing was sent.
+        (
+            3,
+            server,
+            &["send", "%999999", "--key", "C-s", "--if-session", "s"],
+        ),
+        (3, server, &["send", &closed, "a text", "--if-session", "s"]),
+        (3, server, &["send", "%3x", "--stdin", "--if-session", "s"]),
+        (3, server, &["send", &pane, "--if-session", "s"]),
+        (3, server, &["send", &pane, "a text", "--if-session", "s"]),
+        (
+            3,
+            no_server,
+            &["send", &pane, "--stdin", "--paste", "--if-session", "s"],
+        ),
+        (3, no_server, &["send", &pane, "text", "--if-session", "s"]),
+        (
+            3,
+            server,
+            &["-m", "nowhere", "send", &pane, "text", "--if-session", "s"],
         ),
     ] {
         let out = contract_call(config_dir, args, b"a text");
