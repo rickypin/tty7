@@ -51,8 +51,10 @@ pub(crate) struct BotPage {
     reasons: HashSet<u64>,
     /// Whether the rules that the bot goes by are shown.
     rules_open: bool,
-    /// The rules on the page, each with when it came to where it is.
-    rules: Vec<(Rule, Since)>,
+    /// The rules on the page, and since when they are those. Any of them moves
+    /// with any other: a list that is scrolled to its end goes back as it gets
+    /// shorter.
+    rules: (Vec<Rule>, Since),
     /// Where the questions are whose buttons can be pressed, by their ids and
     /// their seqs, and since when.
     places: HashMap<(u64, u64), (Option<Bounds<Pixels>>, Since)>,
@@ -166,7 +168,7 @@ impl BotPage {
             list: new_list(0),
             reasons: HashSet::new(),
             rules_open: false,
-            rules: Vec::new(),
+            rules: Default::default(),
             places: HashMap::new(),
             changed: false,
             scrolled: Rc::default(),
@@ -200,7 +202,7 @@ impl BotPage {
             self.reasons.clear();
             self.list = new_list(rows.len());
             self.rows = Rc::new(rows);
-            self.rules = rules.iter().map(|rule| (rule.clone(), None)).collect();
+            self.rules = (rules.to_vec(), None);
             self.places.clear();
             self.changed = false;
             self.scrolled = Rc::default();
@@ -209,11 +211,9 @@ impl BotPage {
                 .set_scroll_handler(move |_, _, _| scrolled.set(true));
             return;
         }
-        let same = self.rules.iter().zip(rules).take_while(|(a, b)| a.0 == **b);
-        let start = same.count();
-        self.rules.truncate(start);
-        let moved = rules[start..].iter().map(|rule| (rule.clone(), Some(now)));
-        self.rules.extend(moved);
+        if self.rules.0 != rules {
+            self.rules = (rules.to_vec(), Some(now));
+        }
         if *self.rows == rows {
             return;
         }
@@ -843,7 +843,6 @@ impl Tty7App {
                 rule: rule.key.clone(),
                 text: rule.text.clone(),
             };
-            let pressed = rule.clone();
             let end = match dropped {
                 true => div()
                     .flex_none()
@@ -863,8 +862,7 @@ impl Tty7App {
                 .when(connected, |button| {
                     button.on_click(cx.listener(move |this, _, window, cx| {
                         let now = cx.background_executor().now();
-                        let place = this.bot_page.rules.iter().find(|(it, _)| *it == pressed);
-                        if place.is_some_and(|(_, since)| has_settled(*since, now)) {
+                        if has_settled(this.bot_page.rules.1, now) {
                             this.tell_bot(what.clone(), window, cx);
                         }
                     }))
@@ -2275,8 +2273,7 @@ mod tests {
             };
             store.state(&id, change, bots::now_ms()).expect("noted");
             wait_until(&mut win.vcx, "it is known", |cx| {
-                let known = app.read(cx).bot_page.rules.iter().map(|(rule, _)| rule);
-                known.eq(&rules)
+                app.read(cx).bot_page.rules.0 == rules
             });
             draw(win);
         };
@@ -2286,18 +2283,15 @@ mod tests {
         click(&mut win, "bot-rule-drop-1");
         arrived(&mut win, &store, 1);
         goes_by(&mut win, &["w", "y"]);
-        click(&mut win, "bot-rule-drop-1");
+        // Also the one above: in a list that was scrolled it may be there now.
+        for selector in ["bot-rule-drop-0", "bot-rule-drop-1"] {
+            click(&mut win, selector);
+        }
         assert_eq!(waiting(&store), 1);
-        click(&mut win, "bot-rule-drop-0");
-        let told = arrived(&mut win, &store, 2);
-        assert!(
-            matches!(&told[1], What::Forget { rule, .. } if rule == "w"),
-            "that one has not moved: {told:?}"
-        );
         settle(&mut win);
         click(&mut win, "bot-rule-drop-1");
-        let told = arrived(&mut win, &store, 3);
-        assert!(matches!(&told[2], What::Forget { rule, .. } if rule == "y"));
+        let told = arrived(&mut win, &store, 2);
+        assert!(matches!(&told[1], What::Forget { rule, .. } if rule == "y"));
     }
 
     /// Nor does what was written for a question go out as something else.

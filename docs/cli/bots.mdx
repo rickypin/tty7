@@ -97,9 +97,10 @@ A message of the kind `tell` or `reply` is never done by itself, so use a new
 key for each new thing to say. Without a key, each call is a message of its own.
 An `ask` or a `problem` is refused without one, since nothing could end it.
 
-A button under a question does nothing for the first second or so that it is there, so
-that nobody presses one that they have not read. To say how far something is, use a
-`tell` and not an `ask`, whose buttons would be new each time.
+When a question comes up, or is replaced, while its page is open, its buttons do
+nothing for the first second or so, so that nobody presses one that they have not
+read. To say how far something is, use a `tell` and not an `ask`, whose buttons would
+be new each time.
 
 ### Done
 
@@ -218,9 +219,10 @@ printf '%s' '{"kind":"problem","key":"mail-down","text":"No mail for 45 minutes.
 ### How much fits
 
 A call that has more than this is refused with a `2`, and nothing of it is kept. Cut a
-text that comes from somewhere else before the call. What is not kept does not
-count: blanks after the last word, empty lines before the first, and, in all that has
-only one line, more blanks than one between two words.
+text that comes from somewhere else before the call. Every character of a
+`--key` and a `--ref` counts. Of the others, what is not kept does not: blanks after
+the last word, empty lines before the first, and, where there is only one line, more
+blanks than one between two words.
 
 | What | At most |
 |---|---|
