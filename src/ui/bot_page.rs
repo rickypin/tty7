@@ -1,13 +1,15 @@
 //! The page of a standing bot, in the place of the tab: what it said and what the
 //! user said to it, and how it is doing.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
-    ListState, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rems,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    ListState, Pixels, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rems,
 };
 use gpui_component::input::{Input as TextInput, InputEvent, InputState};
 use gpui_component::notification::Notification;
@@ -34,6 +36,11 @@ const TIME_WIDTH: f32 = 3.;
 /// Of the page itself. The rows of a list have to bring their own.
 const INSET: f32 = 24.;
 
+/// How long a button has to be where it is before a press on it counts. The next
+/// question can come to where the pointer is, and the second of two quick clicks
+/// would answer what nobody has read.
+const SETTLES_IN: Duration = Duration::from_millis(800);
+
 /// What this window has of the page, whichever bot it is of.
 pub(crate) struct BotPage {
     pub(crate) focus: FocusHandle,
@@ -44,6 +51,17 @@ pub(crate) struct BotPage {
     reasons: HashSet<u64>,
     /// Whether the rules that the bot goes by are shown.
     rules_open: bool,
+    /// The rules on the page, and since when they are those. Any of them moves
+    /// with any other: a list that is scrolled to its end goes back as it gets
+    /// shorter.
+    rules: (Vec<Rule>, Since),
+    /// Where the questions are whose buttons can be pressed, by their ids and
+    /// their seqs, and since when.
+    places: HashMap<(u64, u64), (Option<Bounds<Pixels>>, Since)>,
+    /// The rows are others than those in `places`.
+    changed: bool,
+    /// The user has scrolled since then.
+    scrolled: Rc<Cell<bool>>,
     /// What the user writes to it.
     input: Entity<InputState>,
     /// What was written to the other bots and not sent.
@@ -109,6 +127,14 @@ enum Row {
     User(Input, Way, Option<String>),
 }
 
+/// `None` if it was there when the page was opened, or if it was the user who
+/// brought it there.
+type Since = Option<Instant>;
+
+fn has_settled(since: Since, now: Instant) -> bool {
+    since.is_none_or(|since| now.saturating_duration_since(since) >= SETTLES_IN)
+}
+
 /// What there is to do about a question.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Answers {
@@ -142,6 +168,10 @@ impl BotPage {
             list: new_list(0),
             reasons: HashSet::new(),
             rules_open: false,
+            rules: Default::default(),
+            places: HashMap::new(),
+            changed: false,
+            scrolled: Rc::default(),
             input,
             drafts: HashMap::new(),
             writing_to: None,
@@ -154,8 +184,9 @@ impl BotPage {
     /// Goes over to the messages there are now. The list stays where the user
     /// has scrolled it to, or at its end if it was there. `written` is whether
     /// there is something in the input.
-    fn show(&mut self, it: BotRef, bot: &ShownBot, written: bool) {
+    fn show(&mut self, it: BotRef, bot: &ShownBot, written: bool, now: Instant) {
         let rows = rows(bot);
+        let rules = bot.bot.as_ref().map_or(&[][..], |bot| &bot.rules);
         // What the bot asks by now may be something else.
         let still = |asked: &Asked| {
             rows.iter().any(|row| {
@@ -171,7 +202,17 @@ impl BotPage {
             self.reasons.clear();
             self.list = new_list(rows.len());
             self.rows = Rc::new(rows);
+            self.rules = (rules.to_vec(), None);
+            self.places.clear();
+            self.changed = false;
+            self.scrolled = Rc::default();
+            let scrolled = self.scrolled.clone();
+            self.list
+                .set_scroll_handler(move |_, _, _| scrolled.set(true));
             return;
+        }
+        if self.rules.0 != rules {
+            self.rules = (rules.to_vec(), Some(now));
         }
         if *self.rows == rows {
             return;
@@ -180,6 +221,31 @@ impl BotPage {
         let start = same.count();
         self.list.splice(start..self.rows.len(), rows.len() - start);
         self.rows = Rc::new(rows);
+        self.changed = true;
+    }
+
+    /// Notes where the questions are, once the page is drawn. One that is new, or
+    /// that something else has moved, is there from `now` on.
+    fn note_places(&mut self, now: Instant) {
+        let opened = self.places.is_empty() && !self.changed;
+        let scrolled = self.scrolled.take() || self.list.is_scrollbar_dragging();
+        let by_user = opened || (scrolled && !self.changed);
+        self.changed = false;
+        let mut places = HashMap::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let Row::Said(message, Answers::Give) = row else {
+                continue;
+            };
+            let question = (message.id, message.seq);
+            let bounds = self.list.bounds_for_item(ix);
+            let since = match self.places.get(&question) {
+                Some((before, since)) if *before == bounds || by_user => *since,
+                None if by_user => None,
+                _ => Some(now),
+            };
+            places.insert(question, (bounds, since));
+        }
+        self.places = places;
     }
 
     /// How far somebody who has the page in front of them has read: to its end,
@@ -501,6 +567,11 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = cx.background_executor().now();
+        let place = self.bot_page.places.get(&(id, seq));
+        if !place.is_some_and(|(_, since)| has_settled(*since, now)) {
+            return;
+        }
         // It may have become another question under the pointer.
         let asked = self.bot_page.rows.iter().find_map(|row| match row {
             Row::Said(m, Answers::Give) if m.id == id && m.seq == seq => Asked::of(m),
@@ -537,7 +608,8 @@ impl Tty7App {
         };
         if let Some(bot) = board.read(cx).bot(it) {
             let written = !self.bot_page.input.read(cx).value().trim().is_empty();
-            self.bot_page.show(it, bot, written);
+            let now = cx.background_executor().now();
+            self.bot_page.show(it, bot, written, now);
         }
     }
 
@@ -546,6 +618,7 @@ impl Tty7App {
         let (MainSelection::Bot(it), Some(board)) = (self.main_selection, bots::board(cx)) else {
             return;
         };
+        self.bot_page.note_places(cx.background_executor().now());
         if self.bot_page.of == Some(it)
             && self.shows_bot(it)
             && let Some(seq) = self.bot_page.read_to()
@@ -788,7 +861,10 @@ impl Tty7App {
                 .debug_selector(move || format!("bot-rule-drop-{ix}"))
                 .when(connected, |button| {
                     button.on_click(cx.listener(move |this, _, window, cx| {
-                        this.tell_bot(what.clone(), window, cx);
+                        let now = cx.background_executor().now();
+                        if has_settled(this.bot_page.rules.1, now) {
+                            this.tell_bot(what.clone(), window, cx);
+                        }
                     }))
                 })
                 .into_any_element(),
@@ -1087,6 +1163,7 @@ fn user_row(
         }))
         .child(
             h_flex()
+                .debug_selector(|| "bot-user-state".into())
                 .gap_2()
                 .items_center()
                 .text_xs()
@@ -1335,10 +1412,12 @@ fn said_row(
                 .child(bots::clock_time(message.at_ms)),
         )
         .child(
+            // A width of its own, to give way in a narrow window. As the rest of the row
+            // up to a maximum, its text would be counted in the lines that it takes at
+            // the width of the whole row, and run over what comes next.
             v_flex()
-                .flex_1()
+                .w(rems(TEXT_WIDTH))
                 .min_w_0()
-                .max_w(rems(TEXT_WIDTH))
                 .gap_1()
                 .text_sm()
                 .children(label)
@@ -1555,6 +1634,68 @@ mod tests {
         win.vcx.update(|window, cx| {
             assert!(app.read(cx).pane_in_front(window, cx).is_some());
         });
+    }
+
+    /// A text has all the lines that it takes at the width it is given, and what
+    /// comes after it is below them: where a text is as wide as it gets, and
+    /// where the window holds it narrower.
+    #[gpui::test]
+    fn what_is_said_is_clear_of_what_comes_after_it(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &[]));
+        open(&mut win, it);
+        let id = "invoice".parse().expect("an id");
+        // From one line to several, so that some take a line more at the width
+        // that they are given than they would at that of the window.
+        for n in (4..48).step_by(4) {
+            let words = vec!["invoice"; n].join(" ");
+            let said = Said {
+                kind: MessageKind::Tell,
+                key: Some(format!("said-{n}")),
+                text: words.clone(),
+                facts: Vec::new(),
+                advice: None,
+                options: Vec::new(),
+                because: Some("A mail came".into()),
+                reference: None,
+            };
+            let (said, _) = store.say(&id, said, bots::now_ms()).expect("filed");
+            let app = win.app.clone();
+            wait_until(&mut win.vcx, "it is on the page", |cx| {
+                let there = |row: &Row| matches!(row, Row::Said(it, _) if it.id == said.id);
+                app.read(cx).bot_page.rows.iter().any(there)
+            });
+            win.vcx.update(|_, cx| {
+                let board = bots::board(cx).expect("there");
+                let what = What::Say { text: words };
+                assert!(board.update(cx, |board, cx| board.tell_bot(it, what, cx)));
+                app.update(cx, |app, cx| app.sync_bot_page(cx));
+            });
+            for width in [1500., 1000., 700.] {
+                win.vcx.simulate_resize(gpui::size(px(width), px(1600.)));
+                draw(&mut win);
+                let mut bounds = |selector: String| {
+                    let selector: &'static str = selector.leak();
+                    win.vcx.debug_bounds(selector).expect(selector)
+                };
+                // That of the user is the last on the page, and so the one with the name.
+                for (row, last) in [
+                    (
+                        format!("bot-said-{}", said.id),
+                        format!("bot-reason-{}", said.id),
+                    ),
+                    ("bot-user".into(), "bot-user-state".into()),
+                ] {
+                    let (row_ends, last_ends) =
+                        (bounds(row.clone()).bottom(), bounds(last).bottom());
+                    assert!(
+                        last_ends <= row_ends,
+                        "{n} words at {width}: {row} ends at {row_ends:?}, what is in it at \
+                         {last_ends:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// What is for a tab or a pane without saying which is for one that is not
@@ -1821,6 +1962,13 @@ mod tests {
             let bot = bots::board(cx).expect("there").read(cx).bot(it).cloned();
             bot.is_some_and(|bot| bot.listens() && bot.messages().contains(&message))
         });
+        settle(win);
+    }
+
+    /// Until the user has had time to see what is there.
+    fn settle(win: &mut Win) {
+        draw(win);
+        win.vcx.executor().advance_clock(SETTLES_IN);
         draw(win);
     }
 
@@ -1948,6 +2096,202 @@ mod tests {
             listens(win, &store, it, news);
         });
         assert!(told(&win), "it is the same question");
+    }
+
+    /// The question with the key `key` as it is on the page, once `is` is so.
+    fn question(win: &mut Win, key: &str, is: impl Fn(&Message) -> bool) -> (u64, u64) {
+        let app = win.app.clone();
+        let mut found = None;
+        wait_until(&mut win.vcx, "it is on the page", |cx| {
+            let rows = &app.read(cx).bot_page.rows;
+            found = rows.iter().find_map(|row| match row {
+                Row::Said(m, Answers::Give) if m.key.as_deref() == Some(key) && is(m) => {
+                    Some((m.id, m.seq))
+                }
+                _ => None,
+            });
+            found.is_some()
+        });
+        draw(win);
+        found.expect("there")
+    }
+
+    /// Since when its buttons are where they are.
+    fn since(win: &Win, question: (u64, u64)) -> Since {
+        win.app
+            .read_with(&win.vcx, |app, _| app.bot_page.places[&question].1)
+    }
+
+    /// Presses the first button of `question`, wherever that is.
+    fn press(win: &mut Win, (id, seq): (u64, u64)) {
+        let app = win.app.clone();
+        win.vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let option = app.bot_page.rows.iter().find_map(|row| match row {
+                    Row::Said(m, _) if m.id == id => m.options.first().cloned(),
+                    _ => None,
+                });
+                app.answer_bot(id, seq, option.expect("a button"), window, cx);
+            })
+        });
+        draw(win);
+    }
+
+    fn waiting(store: &Store) -> usize {
+        let id = "invoice".parse().expect("an id");
+        store.waiting(&id).expect("read").0.len()
+    }
+
+    /// The button of the next question comes to where the one of the last was.
+    #[gpui::test]
+    fn the_second_of_two_quick_clicks_is_not_for_what_has_come_there(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        let id = "invoice".parse().expect("an id");
+        listens(&mut win, &store, it, card("again", &["Draft it again"]));
+        open(&mut win, it);
+        click(&mut win, "bot-option-0");
+        arrived(&mut win, &store, 1);
+
+        store
+            .done(&id, "again", None, bots::now_ms())
+            .expect("done");
+        let next = card("approve", &["Approve"]);
+        store.say(&id, next, bots::now_ms()).expect("filed");
+        let asked = question(&mut win, "approve", |_| true);
+        click(&mut win, "bot-option-0");
+        assert!(
+            win.vcx.debug_bounds("bot-option-0").is_some(),
+            "still asked"
+        );
+        assert_eq!(waiting(&store), 1);
+
+        let at = since(&win, asked).expect("it is new");
+        assert!(!has_settled(Some(at), at + Duration::from_millis(799)));
+        assert!(has_settled(Some(at), at + Duration::from_millis(800)));
+        win.vcx.executor().advance_clock(Duration::from_millis(800));
+        click(&mut win, "bot-option-0");
+        let answers = arrived(&mut win, &store, 2);
+        assert!(matches!(&answers[1], What::Answer { key, .. } if key == "approve"));
+    }
+
+    /// Also a question that was there before can come to where another was.
+    #[gpui::test]
+    fn a_question_that_was_moved_is_not_answered_at_once(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        let id = "invoice".parse().expect("an id");
+        listens(&mut win, &store, it, card("again", &["Draft it again"]));
+        listens(&mut win, &store, it, card("approve", &["Approve"]));
+        open(&mut win, it);
+        settle(&mut win);
+        let asked = question(&mut win, "approve", |_| true);
+        let before = since(&win, asked);
+        assert!(before.is_none_or(|at| has_settled(Some(at), win.vcx.executor().now())));
+
+        // As many rows as before, and none that is new asks anything.
+        let told = Said {
+            kind: MessageKind::Tell,
+            options: Vec::new(),
+            ..card("again", &[])
+        };
+        store.say(&id, told, bots::now_ms()).expect("filed");
+        let app = win.app.clone();
+        wait_until(&mut win.vcx, "it is no question now", |cx| {
+            let asks = |row: &Row| matches!(row, Row::Said(m, Answers::Give) if m.key.as_deref() == Some("again"));
+            !app.read(cx).bot_page.rows.iter().any(asks)
+        });
+        draw(&mut win);
+        press(&mut win, asked);
+        assert_eq!(waiting(&store), 0);
+        settle(&mut win);
+        press(&mut win, asked);
+        arrived(&mut win, &store, 1);
+    }
+
+    /// Only what has moved is held back, and not by the user's own doing.
+    #[gpui::test]
+    fn a_button_that_stays_where_it_is_works_all_the_while(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        let id = "invoice".parse().expect("an id");
+        listens(&mut win, &store, it, card("approve", &["Approve"]));
+        open(&mut win, it);
+        let far = |percent: u32| Said {
+            text: format!("{percent} % done. Stop?"),
+            ..card("far", &["Stop"])
+        };
+        store.say(&id, far(1), bots::now_ms()).expect("filed");
+        question(&mut win, "far", |_| true);
+        settle(&mut win);
+        let asked = question(&mut win, "approve", |_| true);
+        let at = since(&win, asked);
+        for percent in 2..6 {
+            store.say(&id, far(percent), bots::now_ms()).expect("filed");
+            let text = far(percent).text;
+            let new = question(&mut win, "far", |m| m.text == text);
+            assert!(since(&win, new).is_some(), "that one asks something else");
+            assert_eq!(since(&win, asked), at);
+        }
+
+        win.vcx.simulate_resize(gpui::size(px(1000.), px(420.)));
+        settle(&mut win);
+        let (at, place) = (since(&win, asked), |win: &Win| {
+            win.app
+                .read_with(&win.vcx, |app, _| app.bot_page.places[&asked].0)
+        });
+        let before = place(&win);
+        let list = win.vcx.debug_bounds("bot-page").expect("the page");
+        win.vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(60.))),
+            ..Default::default()
+        });
+        draw(&mut win);
+        assert_ne!(place(&win), before, "it has scrolled");
+        assert_eq!(since(&win, asked), at);
+        press(&mut win, asked);
+        arrived(&mut win, &store, 1);
+    }
+
+    /// The next rule comes to where the one that was dropped was.
+    #[gpui::test]
+    fn two_quick_clicks_drop_one_rule(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &[]));
+        open(&mut win, it);
+        let id = "invoice".parse().expect("an id");
+        let app = win.app.clone();
+        let goes_by = |win: &mut Win, keys: &[&str]| {
+            let rule = |key: &&str| Rule {
+                key: key.to_string(),
+                text: format!("Leave {key} alone"),
+                quote: None,
+                at_ms: None,
+            };
+            let rules: Vec<Rule> = keys.iter().map(rule).collect();
+            let change = StateChange {
+                rules: Some(rules.clone()),
+                ..Default::default()
+            };
+            store.state(&id, change, bots::now_ms()).expect("noted");
+            wait_until(&mut win.vcx, "it is known", |cx| {
+                app.read(cx).bot_page.rules.0 == rules
+            });
+            draw(win);
+        };
+        goes_by(&mut win, &["w", "x", "y"]);
+        click(&mut win, "bot-page-rules-toggle");
+        settle(&mut win);
+        click(&mut win, "bot-rule-drop-1");
+        arrived(&mut win, &store, 1);
+        goes_by(&mut win, &["w", "y"]);
+        // Also the one above: in a list that was scrolled it may be there now.
+        for selector in ["bot-rule-drop-0", "bot-rule-drop-1"] {
+            click(&mut win, selector);
+        }
+        assert_eq!(waiting(&store), 1);
+        settle(&mut win);
+        click(&mut win, "bot-rule-drop-1");
+        let told = arrived(&mut win, &store, 2);
+        assert!(matches!(&told[1], What::Forget { rule, .. } if rule == "y"));
     }
 
     /// Nor does what was written for a question go out as something else.
@@ -2093,7 +2437,7 @@ mod tests {
                 let bot = board.bot(it).expect("there").bot.clone().expect("read");
                 bot.paused == Some(paused) && bot.rules == rules
             });
-            draw(win);
+            settle(win);
         };
         let rule = |key: &str| Rule {
             key: key.into(),
