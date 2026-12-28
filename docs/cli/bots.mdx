@@ -88,10 +88,10 @@ them stays until it is given anew, and `""` takes it away.
 
 ## From a program
 
-- **Say where.** `TTY7_CONFIG_DIR` names the config directory, and without it the
-  command uses the one of the user it runs as. For a bot that runs as you, that is
-  the right one. It is found by `HOME`, though (`APPDATA` on Windows), and a
-  service manager may leave that out: then set either of the two.
+- **Run it as you.** The command then uses the same config directory as your app.
+  It finds that by `HOME` (`APPDATA` on Windows), which a service manager may
+  leave out: then set it for the service. For any other directory there is
+  `TTY7_CONFIG_DIR`.
 - **Other users of the machine can see a command line.** `--stdin-json` reads the
   same from stdin, as one JSON object: `text`, `kind`, `key`, `options` and
   `because` for `report`, `key` and `outcome` for `done`, and `next`, `name`,
@@ -101,7 +101,7 @@ them stays until it is given anew, and `""` takes it away.
 | Code | Meaning |
 |---|---|
 | `0` | It is on disk. |
-| `1` | It may not be: the disk is full, a file cannot be read, a newer tty7 has written it. Make the same call again later. With a key, that is safe even if it did get through. |
+| `1` | It may not be: the disk is full, a file cannot be read, a newer tty7 has written it. Make the same call again later. With a key, that is safe even if it did get through, unless you have used the key for something else in between. |
 | `2` | The call is wrong, and would be the next time as well: a text that is too long, an id that is none, a key that no message has. Nothing was changed. |
 
 With `--json`, a call that succeeded prints one object. That of `report` and

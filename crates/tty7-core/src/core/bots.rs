@@ -815,14 +815,18 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = parent {
         private_dir(parent)?;
     }
-    let mut make = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let made = {
         use std::os::unix::fs::DirBuilderExt as _;
-        make.mode(0o700);
-    }
-    match make.create(dir) {
-        Ok(()) => sync_dir(parent.unwrap_or(Path::new("."))),
+        DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let made = DirBuilder::new().create(dir);
+    match made {
+        Ok(()) => sync_dir(parent.unwrap_or(Path::new("."))).inspect_err(|_| {
+            // Or the next call would find it, and take it for kept.
+            let _ = std::fs::remove_dir(dir);
+        }),
         // Another bot was faster.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         Err(e) => Err(e),
@@ -1177,7 +1181,7 @@ mod tests {
     fn one_that_was_open_for_long_is_kept_as_it_ends() {
         let (_dir, store, id) = store();
         let down = said(MessageKind::Problem, Some("mail"), "No mail");
-        let (first, _) = store.say(&id, down, NOW).expect("filed");
+        store.say(&id, down, NOW).expect("filed");
         let later = NOW + 2 * KEEP_FOR.as_millis() as u64;
         let end = Some("It is back".to_string());
         store.done(&id, "mail", end, later).expect("done");
@@ -1189,10 +1193,23 @@ mod tests {
         let much_later = later + 2 * KEEP_FOR.as_millis() as u64;
         store.say(&id, tell("x"), much_later).expect("filed");
         assert_eq!(store.messages(&id).expect("read").len(), 1);
+    }
 
-        // The clock goes back to before the ones that are gone.
-        let (last, _) = store.say(&id, tell("y"), NOW).expect("filed");
-        assert!(last.seq > much_later && last.id > first.id);
+    /// The user has read as far as a `seq`. Whatever comes after goes on above.
+    #[test]
+    fn a_seq_is_not_given_twice_though_the_clock_goes_back() {
+        let (_dir, store, id) = store();
+        store
+            .say(&id, said(MessageKind::Ask, Some("k"), "a"), NOW)
+            .expect("filed");
+        let (highest, _) = store.say(&id, tell("b"), NOW).expect("filed");
+        let later = NOW + 2 * KEEP_FOR.as_millis() as u64;
+        store.done(&id, "k", None, later).expect("done");
+        let kept = store.messages(&id).expect("read");
+        assert_eq!(kept.len(), 1, "the one with the highest is gone");
+
+        let (next, _) = store.say(&id, tell("c"), NOW).expect("filed");
+        assert!(next.seq > highest.seq, "{} {}", next.seq, highest.seq);
     }
 
     #[test]
