@@ -1,4 +1,5 @@
 use clap::{ArgGroup, Args, Parser, Subcommand};
+use tty7_core::core::bots::BotId;
 
 use crate::address::given;
 
@@ -152,6 +153,21 @@ pub enum Command {
 
     #[command(
         subcommand,
+        about = "Standing bots: a program of yours that runs by itself says here what the \
+                 user should know",
+        long_about = "Standing bots: a program of yours that runs by itself says here what \
+                      the user should know.\n\n\
+                      What it says is kept in files under this machine's config directory, and \
+                      shown in the sidebar of every tty7 window that is on this machine. No \
+                      server has to be running. A bot needs three of these: `report` to say \
+                      something, `done` when a question or a problem is over, and `state` to \
+                      say that it is alive. It exits 0 once it is on disk, 1 if that is not \
+                      certain, and 2 if the call would fail again as it is."
+    )]
+    Bot(BotCmd),
+
+    #[command(
+        subcommand,
         about = "Workspaces: the named trees of tabs and panes the server keeps alive"
     )]
     Ws(WsCmd),
@@ -176,6 +192,180 @@ pub enum Command {
 
     #[command(subcommand, about = "The tty7-server process on this machine")]
     Server(ServerCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BotCmd {
+    #[command(about = "Say something to the user; again with the same --key replaces it")]
+    Report(BotReportArgs),
+
+    #[command(about = "End a question or a problem, by its --key")]
+    Done(BotDoneArgs),
+
+    #[command(about = "Say that the bot is alive, and what it does next")]
+    State(BotStateArgs),
+
+    #[command(about = "Every bot on this machine")]
+    Ls,
+
+    #[command(about = "One bot and what it said")]
+    Show {
+        #[arg(value_name = "BOT")]
+        bot: BotId,
+    },
+
+    #[command(about = "Forget a bot, with all that it said. The bot itself goes on running")]
+    Rm {
+        #[arg(value_name = "BOT")]
+        bot: BotId,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BotReportArgs {
+    #[arg(
+        value_name = "BOT",
+        help = "Its id: lowercase letters, digits, '-' and '_', the first a letter or a \
+                digit. The first call with a new one makes the bot"
+    )]
+    pub bot: BotId,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        required_unless_present = "stdin_json",
+        help = "What it has to say"
+    )]
+    pub text: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = BotKindArg::Tell,
+        help = "What it wants of the user by it"
+    )]
+    pub kind: BotKindArg,
+
+    #[arg(
+        long,
+        value_name = "KEY",
+        allow_hyphen_values = true,
+        help = "The bot's own name for this message. While one with this key is there and not \
+                done, it is replaced; the same words again change nothing. A question or a \
+                problem needs one, to be ended by"
+    )]
+    pub key: Option<String>,
+
+    #[arg(
+        long = "option",
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "An answer to suggest, with --kind ask. Repeat for more"
+    )]
+    pub options: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "What made the bot say this"
+    )]
+    pub because: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["text", "kind", "key", "options", "because"],
+        help = "Read it from stdin instead, as one JSON object: text, kind, key, options, \
+                because. Other users of the machine can see a command line, but not this"
+    )]
+    pub stdin_json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BotDoneArgs {
+    #[arg(value_name = "BOT")]
+    pub bot: BotId,
+
+    #[arg(
+        long,
+        value_name = "KEY",
+        allow_hyphen_values = true,
+        required_unless_present = "stdin_json",
+        help = "The --key that it was reported with"
+    )]
+    pub key: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "How it ended"
+    )]
+    pub outcome: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["key", "outcome"],
+        help = "Read them from stdin instead, as one JSON object: key, outcome"
+    )]
+    pub stdin_json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BotStateArgs {
+    #[arg(value_name = "BOT")]
+    pub bot: BotId,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "What it does next, and when: the line under its name. \"\" takes it away"
+    )]
+    pub next: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        allow_hyphen_values = true,
+        help = "What the user calls it"
+    )]
+    pub name: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Where it can be seen in a browser. \"\" takes it away"
+    )]
+    pub url: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "TIME",
+        help = "Count it as lost after this long without a call: 90m, 26h, 2d. 0 for never, \
+                which it is until this is given"
+    )]
+    pub stale_after: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["next", "name", "url", "stale_after"],
+        help = "Read them from stdin instead, as one JSON object: next, name, url, stale_after"
+    )]
+    pub stdin_json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BotKindArg {
+    /// For the user to know. Nothing pops up
+    Tell,
+    /// It needs an answer. Stays open until `done`
+    Ask,
+    /// Something is broken. Stays open until `done`
+    Problem,
+    /// Its answer to what the user said
+    Reply,
 }
 
 #[derive(Debug, Args)]
@@ -1254,6 +1444,10 @@ mod tests {
         assert!(matches!(
             parse(&["tty7", "agents"]).command,
             Some(Command::Agents)
+        ));
+        assert!(matches!(
+            parse(&["tty7", "bot", "show", "bills"]).command,
+            Some(Command::Bot(BotCmd::Show { bot })) if bot.as_str() == "bills"
         ));
         assert!(matches!(
             parse(&["tty7", "events"]).command,

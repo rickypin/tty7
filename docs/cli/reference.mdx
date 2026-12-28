@@ -624,6 +624,24 @@ working inside the checkout; pass `--close-panes` to close them first, as
 is the ref with the last state, or `null` if a worktree without uncommitted
 changes went without one.
 
+## `bot` — standing bots
+
+Where a program that runs by itself leaves word for you. All of it is files on
+this machine: no server is needed, and `-m` is refused. What a bot can rely on
+is in [Reporting from a bot](/cli/bots).
+
+| Command | Effect | JSON |
+|---|---|---|
+| `bot report BOT --text TEXT [--kind tell\|ask\|problem\|reply] [--key KEY] [--option TEXT]… [--because TEXT]` | Say something. While a message with this key is there and not done, it is replaced | `{"bot","id","key","filed"}` |
+| `bot done BOT --key KEY [--outcome TEXT]` | End a question or a problem | `{"bot","id","key","filed"}` |
+| `bot state BOT [--next TEXT] [--name NAME] [--url URL] [--stale-after TIME]` | Say that it is alive, and what it does next | `{"bot","name","url","next","stale_after_secs","seen_at_ms"}` |
+| `bot ls` | Every bot on this machine | `{"bots":[…]}`, each as from `state`, with `overdue` and `open`. One whose files cannot be read is `{"bot","error"}` |
+| `bot show BOT` | One bot and what it said | as from `state`, with `overdue` and `messages` |
+| `bot rm BOT` | Forget a bot, with all that it said | `{"bot","removed"}` |
+
+`report`, `done` and `state` take `--stdin-json` instead of their options, and
+print nothing without `--json`. A question or a problem needs a `--key`.
+
 ## `pane` — panes
 
 | Command | Effect | JSON |

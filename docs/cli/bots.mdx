@@ -1,0 +1,127 @@
+---
+title: "Reporting from a bot"
+description: "How a program that runs by itself tells you things through tty7."
+---
+
+A standing bot is a program of yours that runs all the time, or wakes up now and
+then, with a job of its own: it watches a mailbox, a build, the bills. It is not
+part of tty7. It has its own repository and its own service, and tty7 neither
+starts nor stops it. When it has something to tell you, it runs `tty7 bot`:
+
+```bash
+tty7 bot report bills --text "One bill came in, from OpenAI."
+
+tty7 bot report bills --kind ask --key ask:7 \
+  --text "Three bills of last month are missing. Have you stopped these, or are they late?" \
+  --option "Stopped" --option "Late" \
+  --because "the check of every morning"
+
+tty7 bot done bills --key ask:7 --outcome "Stopped, as you said"
+
+tty7 bot state bills --name "Bills" --next "Another look on the 30th" --stale-after 26h
+```
+
+`bills` is the id of the bot: up to 48 lowercase letters, digits, `-` and `_`,
+starting with a letter or a digit. What Windows calls its devices, such as `con`
+and `com1`, cannot be one. The first call with a new id makes the bot, so
+there is nothing to register.
+
+What a bot says is kept in files under the
+[config directory](/reference/configuration) of the machine it runs on. **No
+server has to be running**: the message is on disk when the command exits, and
+is there to read when tty7 is.
+
+This page says what a bot can rely on. Every option is in the help of each
+command, `tty7 bot report --help` for one.
+
+## Saying something
+
+`--kind` is what the bot wants of you by it:
+
+| `--kind` | For | Stays open |
+|---|---|---|
+| `tell` | Something to know. It is what you get without `--kind`. | no |
+| `ask` | A question. `--option`, up to six times, suggests an answer. | until `done` |
+| `problem` | Something that is broken, the bot itself for one. | until `done` |
+| `reply` | Its answer to something you said. | no |
+
+A message is plain text, with line breaks if you like, and up to 8 KiB. Control
+characters are left out of it. `--because` says what made the bot say this.
+
+### The key
+
+**Give every message a `--key`** that the bot would come up with again: `ask:7`,
+`bill:2026-12-26:anthropic`. A bot that crashes right after a call does not know
+whether it got through, and with a key it can simply call again:
+
+- The same key and the same words change nothing.
+- The same key and other words, or another kind, replace the message. You get to
+  see it as unread again. An `ask` that is replaced with a `tell` is no longer
+  open.
+- Once the message is `done`, its key is free. The next report with it is a new
+  message, so `mail-down` can be the key each time the mail is down.
+
+A message of the kind `tell` or `reply` is never done by itself, so use a new
+key for each new thing to say. Without a key, each call is a message of its own.
+An `ask` or a `problem` is refused without one, since nothing could end it.
+
+### Done
+
+An `ask` or a `problem` counts as open until the bot ends it with `tty7 bot
+done`, whether it was answered here, settled elsewhere, or no longer matters.
+`--outcome` says how it ended, and is shown under the message. To end one twice
+does no harm.
+
+A bot can have 50 open at most. The next report of these kinds is refused.
+
+## Being alive
+
+A quiet bot and a dead one look the same. `tty7 bot state` without any option
+says that the bot is alive, and so does each `report` and `done`. With `--stale-after`,
+tty7 calls it lost once it has not been heard of for that long: `90m`, `26h`,
+`2d`, at least a minute. Without, never. Choose something longer than the bot
+sleeps.
+
+`--next` is one line on what it does next and when, in its own words. `--name`
+is what you call it, and `--url` a page of its own to open in a browser. Each of
+them stays until it is given anew, and `""` takes it away.
+
+## From a program
+
+- **Run it as you.** The command then uses the same config directory as your app.
+  It finds that by `HOME` (`APPDATA` on Windows), which a service manager may
+  leave out: then set it for the service. For any other directory there is
+  `TTY7_CONFIG_DIR`.
+- **Other users of the machine can see a command line.** `--stdin-json` reads the
+  same from stdin, as one JSON object: `text`, `kind`, `key`, `options` and
+  `because` for `report`, `key` and `outcome` for `done`, and `next`, `name`,
+  `url` and `stale_after` for `state`. A field with another name is an error.
+- **Go by the exit code:**
+
+| Code | Meaning |
+|---|---|
+| `0` | It is on disk. |
+| `1` | It may not be: the disk is full, a file cannot be read, a newer tty7 has written it. Make the same call again later. With a key, that is safe even if it did get through, unless you have used the key for something else in between. |
+| `2` | The call is wrong, and would be the next time as well: a text that is too long, an id that is none, a key that no message has. Nothing was changed. |
+
+With `--json`, a call that succeeded prints one object. That of `report` and
+`done` has the `bot`, the `id` and `key` of the message, and `filed`: `"new"`,
+`"changed"` or `"unchanged"`. New fields can come at any time.
+
+```bash
+printf '%s' '{"kind":"problem","key":"mail-down","text":"No mail for 45 minutes."}' |
+  tty7 bot report bills --stdin-json --json
+# {"bot":"bills","filed":"new","id":1766912345678,"key":"mail-down"}
+```
+
+## What is kept, and for whom
+
+Messages are kept for 180 days, the last 500 of them and up to 1 MiB. One that
+is open stays, however old it is, and the 180 days begin once it is done. `tty7 bot ls` and `tty7 bot show` print them,
+and `tty7 bot rm` deletes a bot with all that it said. The program itself goes on
+running, and its next call makes the bot anew.
+
+The files are in `bots/` in the config directory, and on Unix only you can read
+them. They are not for other programs: use the commands, whose way of calling
+stays. Every program that runs as you can call them, too, in the name of any
+bot. So what a bot said here proves nothing.
