@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
@@ -34,6 +35,11 @@ const TIME_WIDTH: f32 = 3.;
 /// Of the page itself. The rows of a list have to bring their own.
 const INSET: f32 = 24.;
 
+/// How long the page has to be as it is before a press on it counts. The next
+/// question can come to where the pointer is, with another button under it, and
+/// the second of two quick clicks would answer what nobody has read.
+const SETTLES_IN: Duration = Duration::from_millis(800);
+
 /// What this window has of the page, whichever bot it is of.
 pub(crate) struct BotPage {
     pub(crate) focus: FocusHandle,
@@ -44,6 +50,9 @@ pub(crate) struct BotPage {
     reasons: HashSet<u64>,
     /// Whether the rules that the bot goes by are shown.
     rules_open: bool,
+    rules: Vec<Rule>,
+    /// When buttons last came to where there were others, or none.
+    moved: Option<Instant>,
     /// What the user writes to it.
     input: Entity<InputState>,
     /// What was written to the other bots and not sent.
@@ -142,6 +151,8 @@ impl BotPage {
             list: new_list(0),
             reasons: HashSet::new(),
             rules_open: false,
+            rules: Vec::new(),
+            moved: None,
             input,
             drafts: HashMap::new(),
             writing_to: None,
@@ -154,8 +165,9 @@ impl BotPage {
     /// Goes over to the messages there are now. The list stays where the user
     /// has scrolled it to, or at its end if it was there. `written` is whether
     /// there is something in the input.
-    fn show(&mut self, it: BotRef, bot: &ShownBot, written: bool) {
+    fn show(&mut self, it: BotRef, bot: &ShownBot, written: bool, now: Instant) {
         let rows = rows(bot);
+        let rules = bot.bot.as_ref().map_or(&[][..], |bot| &bot.rules);
         // What the bot asks by now may be something else.
         let still = |asked: &Asked| {
             rows.iter().any(|row| {
@@ -171,15 +183,39 @@ impl BotPage {
             self.reasons.clear();
             self.list = new_list(rows.len());
             self.rows = Rc::new(rows);
+            self.rules = rules.to_vec();
+            self.moved = None;
             return;
+        }
+        if self.rules != rules {
+            self.rules = rules.to_vec();
+            self.moved = Some(now);
         }
         if *self.rows == rows {
             return;
+        }
+        // Not at every change: a bot can put how far it is into a message, over and
+        // over, and its buttons are to work all the while.
+        let asked = |rows: &[Row]| -> HashSet<(u64, u64)> {
+            let asked = rows.iter().filter_map(|row| match row {
+                Row::Said(m, Answers::Give) => Some((m.id, m.seq)),
+                _ => None,
+            });
+            asked.collect()
+        };
+        if self.rows.len() != rows.len() || !asked(&rows).is_subset(&asked(&self.rows)) {
+            self.moved = Some(now);
         }
         let same = self.rows.iter().zip(&rows).take_while(|(a, b)| a == b);
         let start = same.count();
         self.list.splice(start..self.rows.len(), rows.len() - start);
         self.rows = Rc::new(rows);
+    }
+
+    /// Whether the user can have meant the button that they pressed.
+    fn has_settled(&self, now: Instant) -> bool {
+        self.moved
+            .is_none_or(|moved| now.saturating_duration_since(moved) >= SETTLES_IN)
     }
 
     /// How far somebody who has the page in front of them has read: to its end,
@@ -501,6 +537,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.bot_page.has_settled(cx.background_executor().now()) {
+            return;
+        }
         // It may have become another question under the pointer.
         let asked = self.bot_page.rows.iter().find_map(|row| match row {
             Row::Said(m, Answers::Give) if m.id == id && m.seq == seq => Asked::of(m),
@@ -537,7 +576,8 @@ impl Tty7App {
         };
         if let Some(bot) = board.read(cx).bot(it) {
             let written = !self.bot_page.input.read(cx).value().trim().is_empty();
-            self.bot_page.show(it, bot, written);
+            let now = cx.background_executor().now();
+            self.bot_page.show(it, bot, written, now);
         }
     }
 
@@ -788,7 +828,9 @@ impl Tty7App {
                 .debug_selector(move || format!("bot-rule-drop-{ix}"))
                 .when(connected, |button| {
                     button.on_click(cx.listener(move |this, _, window, cx| {
-                        this.tell_bot(what.clone(), window, cx);
+                        if this.bot_page.has_settled(cx.background_executor().now()) {
+                            this.tell_bot(what.clone(), window, cx);
+                        }
                     }))
                 })
                 .into_any_element(),
@@ -1087,6 +1129,7 @@ fn user_row(
         }))
         .child(
             h_flex()
+                .debug_selector(|| "bot-user-state".into())
                 .gap_2()
                 .items_center()
                 .text_xs()
@@ -1335,10 +1378,12 @@ fn said_row(
                 .child(bots::clock_time(message.at_ms)),
         )
         .child(
+            // A width of its own, to give way in a narrow window. As the rest of the row
+            // up to a maximum, its text would be counted in the lines that it takes at
+            // the width of the whole row, and run over what comes next.
             v_flex()
-                .flex_1()
+                .w(rems(TEXT_WIDTH))
                 .min_w_0()
-                .max_w(rems(TEXT_WIDTH))
                 .gap_1()
                 .text_sm()
                 .children(label)
@@ -1555,6 +1600,68 @@ mod tests {
         win.vcx.update(|window, cx| {
             assert!(app.read(cx).pane_in_front(window, cx).is_some());
         });
+    }
+
+    /// A text has all the lines that it takes at the width it is given, and what
+    /// comes after it is below them: where a text is as wide as it gets, and
+    /// where the window holds it narrower.
+    #[gpui::test]
+    fn what_is_said_is_clear_of_what_comes_after_it(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &[]));
+        open(&mut win, it);
+        let id = "invoice".parse().expect("an id");
+        // From one line to several, so that some take a line more at the width
+        // that they are given than they would at that of the window.
+        for n in (4..48).step_by(4) {
+            let words = vec!["invoice"; n].join(" ");
+            let said = Said {
+                kind: MessageKind::Tell,
+                key: Some(format!("said-{n}")),
+                text: words.clone(),
+                facts: Vec::new(),
+                advice: None,
+                options: Vec::new(),
+                because: Some("A mail came".into()),
+                reference: None,
+            };
+            let (said, _) = store.say(&id, said, bots::now_ms()).expect("filed");
+            let app = win.app.clone();
+            wait_until(&mut win.vcx, "it is on the page", |cx| {
+                let there = |row: &Row| matches!(row, Row::Said(it, _) if it.id == said.id);
+                app.read(cx).bot_page.rows.iter().any(there)
+            });
+            win.vcx.update(|_, cx| {
+                let board = bots::board(cx).expect("there");
+                let what = What::Say { text: words };
+                assert!(board.update(cx, |board, cx| board.tell_bot(it, what, cx)));
+                app.update(cx, |app, cx| app.sync_bot_page(cx));
+            });
+            for width in [1500., 1000., 700.] {
+                win.vcx.simulate_resize(gpui::size(px(width), px(1600.)));
+                draw(&mut win);
+                let mut bounds = |selector: String| {
+                    let selector: &'static str = selector.leak();
+                    win.vcx.debug_bounds(selector).expect(selector)
+                };
+                // That of the user is the last on the page, and so the one with the name.
+                for (row, last) in [
+                    (
+                        format!("bot-said-{}", said.id),
+                        format!("bot-reason-{}", said.id),
+                    ),
+                    ("bot-user".into(), "bot-user-state".into()),
+                ] {
+                    let (row_ends, last_ends) =
+                        (bounds(row.clone()).bottom(), bounds(last).bottom());
+                    assert!(
+                        last_ends <= row_ends,
+                        "{n} words at {width}: {row} ends at {row_ends:?}, what is in it at \
+                         {last_ends:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// What is for a tab or a pane without saying which is for one that is not
@@ -1821,6 +1928,13 @@ mod tests {
             let bot = bots::board(cx).expect("there").read(cx).bot(it).cloned();
             bot.is_some_and(|bot| bot.listens() && bot.messages().contains(&message))
         });
+        settle(win);
+    }
+
+    /// Until the user has had time to see what is there.
+    fn settle(win: &mut Win) {
+        draw(win);
+        win.vcx.executor().advance_clock(SETTLES_IN);
         draw(win);
     }
 
@@ -1948,6 +2062,85 @@ mod tests {
             listens(win, &store, it, news);
         });
         assert!(told(&win), "it is the same question");
+    }
+
+    /// The button of the next question comes to where the one of the last was, and
+    /// the next rule to where the one that was dropped was.
+    #[gpui::test]
+    fn the_second_of_two_quick_clicks_is_not_for_what_has_come_there(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("again", &["Draft it again"]));
+        open(&mut win, it);
+        let id = "invoice".parse().expect("an id");
+        click(&mut win, "bot-option-0");
+        arrived(&mut win, &store, 1);
+        store
+            .done(&id, "again", None, bots::now_ms())
+            .expect("done");
+        let next = card("approve", &["Approve"]);
+        store.say(&id, next, bots::now_ms()).expect("filed");
+        let app = win.app.clone();
+        wait_until(&mut win.vcx, "the next one is on the page", |cx| {
+            let asks = |row: &Row| matches!(row, Row::Said(m, Answers::Give) if m.key.as_deref() == Some("approve"));
+            app.read(cx).bot_page.rows.iter().any(asks)
+        });
+        draw(&mut win);
+        click(&mut win, "bot-option-0");
+        assert!(
+            win.vcx.debug_bounds("bot-option-0").is_some(),
+            "still asked"
+        );
+        assert_eq!(store.waiting(&id).expect("read").0.len(), 1);
+
+        // What a bot says of how far it is does not keep the buttons from working.
+        let progress = |percent: u32| Said {
+            text: format!("{percent} %"),
+            kind: MessageKind::Tell,
+            options: Vec::new(),
+            ..card("far", &[])
+        };
+        store.say(&id, progress(1), bots::now_ms()).expect("filed");
+        wait_until(&mut win.vcx, "it is on the page", |cx| said(&app, cx) == 5);
+        settle(&mut win);
+        store.say(&id, progress(2), bots::now_ms()).expect("filed");
+        wait_until(&mut win.vcx, "it is on the page", |cx| {
+            let two = |row: &Row| matches!(row, Row::Said(m, _) if m.text == "2 %");
+            app.read(cx).bot_page.rows.iter().any(two)
+        });
+        draw(&mut win);
+        click(&mut win, "bot-option-0");
+        let answers = arrived(&mut win, &store, 2);
+        assert!(matches!(&answers[1], What::Answer { key, .. } if key == "approve"));
+
+        let rule = |key: &str| Rule {
+            key: key.into(),
+            text: format!("Leave {key} alone"),
+            quote: None,
+            at_ms: None,
+        };
+        let goes_by = |win: &mut Win, rules: Vec<Rule>| {
+            let change = StateChange {
+                rules: Some(rules.clone()),
+                ..Default::default()
+            };
+            store.state(&id, change, bots::now_ms()).expect("noted");
+            wait_until(&mut win.vcx, "it is known", |cx| {
+                app.read(cx).bot_page.rules == rules
+            });
+            draw(win);
+        };
+        goes_by(&mut win, vec![rule("x"), rule("y")]);
+        click(&mut win, "bot-page-rules-toggle");
+        settle(&mut win);
+        click(&mut win, "bot-rule-drop-0");
+        arrived(&mut win, &store, 3);
+        goes_by(&mut win, vec![rule("y")]);
+        click(&mut win, "bot-rule-drop-0");
+        assert_eq!(store.waiting(&id).expect("read").0.len(), 3);
+        settle(&mut win);
+        click(&mut win, "bot-rule-drop-0");
+        let told = arrived(&mut win, &store, 4);
+        assert!(matches!(&told[3], What::Forget { rule, .. } if rule == "y"));
     }
 
     /// Nor does what was written for a question go out as something else.
@@ -2093,7 +2286,7 @@ mod tests {
                 let bot = board.bot(it).expect("there").bot.clone().expect("read");
                 bot.paused == Some(paused) && bot.rules == rules
             });
-            draw(win);
+            settle(win);
         };
         let rule = |key: &str| Rule {
             key: key.into(),
