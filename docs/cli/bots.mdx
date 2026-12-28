@@ -218,8 +218,9 @@ printf '%s' '{"kind":"problem","key":"mail-down","text":"No mail for 45 minutes.
 ### How much fits
 
 A call that has more than this is refused with a `2`, and nothing of it is kept. Cut a
-text that comes from somewhere else before the call. Blanks at the ends do not count,
-and where there is only one line, neither do more blanks than one between two words.
+text that comes from somewhere else before the call. What is not kept does not
+count: blanks after the last word, empty lines before the first, and, in all that has
+only one line, more blanks than one between two words.
 
 | What | At most |
 |---|---|
