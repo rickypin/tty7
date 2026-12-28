@@ -297,12 +297,13 @@ fn follow(store: &Store, id: &BotId) -> Result<Outcome> {
     }
 }
 
-/// Whether stdout is a pipe whose other end is closed.
+/// Whether stdout is a pipe or a socket whose other end is closed.
 #[cfg(unix)]
 fn nobody_reads() -> bool {
     let mut stdout = libc::pollfd {
         fd: libc::STDOUT_FILENO,
-        events: 0,
+        // macOS does not look at one that is asked nothing, not even for a hangup.
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: one `pollfd`, which outlives the call. It does not wait.

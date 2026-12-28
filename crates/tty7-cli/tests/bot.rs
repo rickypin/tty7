@@ -3,7 +3,7 @@
 use std::io::Write as _;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -302,6 +302,39 @@ fn following_gives_each_once_and_ends_with_its_reader() {
     // On Windows it finds out by writing.
     #[cfg(not(unix))]
     put(&home, "3-a.json", r#""kind":"resume""#);
+    ends(child);
+}
+
+/// It is a socket that a program in Node gives its children for a stdout.
+#[cfg(unix)]
+#[test]
+fn following_ends_with_a_reader_at_a_socket() {
+    let home = Home::new();
+    home.json(&["bot", "inbox", "b"]);
+    put(&home, "1-a.json", r#""kind":"pause""#);
+    let (ours, its) = std::os::unix::net::UnixStream::pair().expect("a pair");
+    let child = home
+        .command(&["bot", "inbox", "b", "--follow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(its)))
+        .spawn()
+        .expect("it runs");
+    let mut ours = BufReader::new(ours);
+    let mut next = || {
+        let mut line = String::new();
+        ours.read_line(&mut line).expect("a line");
+        line
+    };
+    assert!(next().contains("1-a"));
+    put(&home, "2-a.json", r#""kind":"resume""#);
+    assert!(next().contains("2-a"), "it goes on while somebody reads");
+
+    drop(ours);
+    ends(child);
+}
+
+/// Nobody reads what `child` prints any more, and it finds that out.
+fn ends(mut child: Child) {
     let until = Instant::now() + Duration::from_secs(20);
     let ended = loop {
         match child.try_wait().expect("asked") {
