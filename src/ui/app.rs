@@ -1998,7 +1998,7 @@ impl Tty7App {
             sidebar_scroll: gpui::ScrollHandle::new(),
             agent_session_scroll: gpui::ScrollHandle::new(),
             agent_session_detail_ui: Default::default(),
-            bot_page: crate::ui::bot_page::BotPage::new(cx),
+            bot_page: crate::ui::bot_page::BotPage::new(window, cx),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -5100,7 +5100,7 @@ impl Tty7App {
             return;
         }
         if self.on_bot_page() {
-            window.focus(&self.bot_page.focus, cx);
+            self.focus_bot_page(window, cx);
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else {

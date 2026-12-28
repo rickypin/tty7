@@ -214,7 +214,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
                      have written here, not there"
                 )));
             }
-            crate::bot::bot(cmd)
+            crate::bot::bot(cmd, quiet)
         }
         Some(Command::Worktree(cmd)) => {
             if let Some(machine) = machine.as_deref() {

@@ -1,25 +1,35 @@
-//! The page of a standing bot, in the place of the tab: what it said, and how it
-//! is doing.
+//! The page of a standing bot, in the place of the tab: what it said and what the
+//! user said to it, and how it is doing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListState,
-    SharedString, Window, div, prelude::*, px, rems,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
+    ListState, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rems,
 };
-use gpui_component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
-use tty7_core::core::bots::{Message, MessageKind, is_web_address};
+use gpui_component::input::{Input as TextInput, InputEvent, InputState};
+use gpui_component::notification::Notification;
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use tty7_core::core::bots::{
+    Entry, Input, Message, MessageKind, Rule, What, is_web_address, said_by_user,
+};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::ui::app::{MainSelection, OverlayTop, Tty7App};
-use crate::ui::bots::{self, BotRef, BotTone, ShownBot};
+use crate::ui::bots::{self, BotRef, BotTone, ShownBot, Way};
 use crate::ui::diff_overlay::tabular;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
+use crate::ui::own_window;
 
 /// As wide as text is still easy to read.
 const TEXT_WIDTH: f32 = 46.;
+
+/// Of the column to the left of the text, with the times.
+const TIME_WIDTH: f32 = 3.;
 
 /// Of the page itself. The rows of a list have to bring their own.
 const INSET: f32 = 24.;
@@ -32,30 +42,130 @@ pub(crate) struct BotPage {
     list: ListState,
     /// The messages, by their ids, whose reason is shown.
     reasons: HashSet<u64>,
+    /// Whether the rules that the bot goes by are shown.
+    rules_open: bool,
+    /// What the user writes to it.
+    input: Entity<InputState>,
+    /// What was written to the other bots and not sent.
+    drafts: HashMap<BotRef, Draft>,
+    /// The bot that it is written to: the one whose page was open last.
+    writing_to: Option<BotRef>,
+    /// The question that what is written answers, and not just anything.
+    answering: Option<Asked>,
+    /// It is not asked any more, or not like that. What was written to answer it
+    /// is not to go to the bot as something else without the user knowing.
+    answering_late: bool,
+    _input_sub: Subscription,
+}
+
+#[derive(Default)]
+struct Draft {
+    text: String,
+    answering: Option<Asked>,
+}
+
+/// A question, as the user had it before them.
+#[derive(Clone, Debug, PartialEq)]
+struct Asked {
+    id: u64,
+    seq: u64,
+    key: String,
+    reference: Option<String>,
+    text: String,
+}
+
+impl Asked {
+    /// `None` of a message that is no question to be answered.
+    fn of(message: &Message) -> Option<Asked> {
+        (message.kind == MessageKind::Ask && message.is_open()).then_some(())?;
+        Some(Asked {
+            id: message.id,
+            seq: message.seq,
+            key: message.key.clone()?,
+            reference: message.reference.clone(),
+            text: bots::first_line(&message.text).chars().take(200).collect(),
+        })
+    }
+
+    fn answer(self, option: Option<String>, text: Option<String>) -> What {
+        What::Answer {
+            key: self.key,
+            seq: self.seq,
+            asked: self.text,
+            reference: self.reference,
+            option,
+            text,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
     /// What follows was said on the day of this time.
     Day(u64),
-    Said(Message),
+    Said(Message, Answers),
+    /// What the user said. With the question that it answers, if that is not
+    /// right above it.
+    User(Input, Way, Option<String>),
+}
+
+/// What there is to do about a question.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answers {
+    /// It is none, or it is over, or it was answered.
+    None,
+    /// To read what it suggests, since the bot takes no answers here.
+    Read,
+    Give,
 }
 
 impl BotPage {
-    pub(crate) fn new(cx: &mut Context<Tty7App>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Tty7App>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+        });
+        let _input_sub = own_window::subscribe(
+            &input,
+            cx,
+            |this: &mut Tty7App, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift: false, .. } => this.say_to_bot(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         BotPage {
             focus: cx.focus_handle(),
             of: None,
             rows: Rc::default(),
             list: new_list(0),
             reasons: HashSet::new(),
+            rules_open: false,
+            input,
+            drafts: HashMap::new(),
+            writing_to: None,
+            answering: None,
+            answering_late: false,
+            _input_sub,
         }
     }
 
     /// Goes over to the messages there are now. The list stays where the user
-    /// has scrolled it to, or at its end if it was there.
-    fn show(&mut self, it: BotRef, messages: &[Message]) {
-        let rows = rows(messages);
+    /// has scrolled it to, or at its end if it was there. `written` is whether
+    /// there is something in the input.
+    fn show(&mut self, it: BotRef, bot: &ShownBot, written: bool) {
+        let rows = rows(bot);
+        // What the bot asks by now may be something else.
+        let still = |asked: &Asked| {
+            rows.iter().any(|row| {
+                matches!(row, Row::Said(m, Answers::Give) if m.id == asked.id && m.seq == asked.seq)
+            })
+        };
+        self.answering_late = !self.answering.as_ref().is_some_and(still);
+        if self.answering_late && !written {
+            self.answering = None;
+        }
         if self.of != Some(it) {
             self.of = Some(it);
             self.reasons.clear();
@@ -75,10 +185,10 @@ impl BotPage {
     /// How far somebody who has the page in front of them has read: to its end,
     /// unless they have scrolled up from there.
     fn read_to(&self) -> Option<u64> {
-        let last = match self.rows.last() {
-            Some(Row::Said(message)) => message.seq,
-            _ => return None,
-        };
+        let last = self.rows.iter().rev().find_map(|row| match row {
+            Row::Said(message, _) => Some(message.seq),
+            Row::Day(_) | Row::User(..) => None,
+        })?;
         self.list.is_following_tail().then_some(last)
     }
 
@@ -86,7 +196,7 @@ impl BotPage {
         if !self.reasons.remove(&id) {
             self.reasons.insert(id);
         }
-        let row = |row: &Row| matches!(row, Row::Said(m) if m.id == id);
+        let row = |row: &Row| matches!(row, Row::Said(m, _) if m.id == id);
         if let Some(ix) = self.rows.iter().position(row) {
             self.list.remeasure_items(ix..ix + 1);
         }
@@ -99,15 +209,43 @@ fn new_list(rows: usize) -> ListState {
     list
 }
 
-fn rows(messages: &[Message]) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(messages.len() + 8);
+fn rows(bot: &ShownBot) -> Vec<Row> {
+    let conversation = bot.conversation();
+    let mut rows = Vec::with_capacity(conversation.len() + 8);
     let mut last: Option<u64> = None;
-    for message in messages {
-        if last.is_none_or(|last| !bots::same_day(last, message.at_ms)) {
-            rows.push(Row::Day(message.at_ms));
+    let mut above: Option<&Message> = None;
+    for (entry, way) in &conversation {
+        let at_ms = match entry {
+            Entry::Bot(message) => message.at_ms,
+            Entry::User(input) => input.at_ms,
+        };
+        if last.is_none_or(|last| !bots::same_day(last, at_ms)) {
+            rows.push(Row::Day(at_ms));
         }
-        last = Some(message.at_ms);
-        rows.push(Row::Said(message.clone()));
+        last = Some(at_ms);
+        match *entry {
+            Entry::Bot(message) => {
+                let answers = match Asked::of(message) {
+                    Some(_) if bot.is_answered(message) => Answers::None,
+                    Some(_) if bot.listens() => Answers::Give,
+                    Some(_) => Answers::Read,
+                    None => Answers::None,
+                };
+                rows.push(Row::Said(message.clone(), answers));
+                above = Some(message);
+            }
+            Entry::User(input) => {
+                let question = match &input.what {
+                    // It is right above.
+                    What::Answer { .. } if above.is_some_and(|m| input.answers(m)) => None,
+                    What::Answer { asked, .. } if !asked.is_empty() => Some(asked.clone()),
+                    _ => None,
+                };
+                let way = way.clone().unwrap_or(Way::Waits);
+                rows.push(Row::User(input.clone(), way, question));
+                above = None;
+            }
+        }
     }
     rows
 }
@@ -257,12 +395,120 @@ impl Tty7App {
             self.main_selection = MainSelection::Bot(it);
             // From a page that was scrolled up, the way back is to the end.
             self.bot_page.of = None;
+            self.bot_page.rules_open = false;
+            self.take_up_draft(it, window, cx);
         }
         // Away from the terminal that is not on screen now, where what is typed
         // would go to its shell.
         self.focus_active(window, cx);
         self.sync_bot_page(cx);
         cx.notify();
+    }
+
+    /// Has the input hold what was written to `it`, and keeps what is in there for
+    /// the bot that it was written to.
+    fn take_up_draft(&mut self, it: BotRef, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.bot_on_page(cx).map(|bot| bot.name().to_string());
+        let hint = t_fmt(L10nKey::BotSayTo, &[("name", &name.unwrap_or_default())]);
+        let page = &mut self.bot_page;
+        let input = page.input.clone();
+        input.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        let before = page.writing_to.replace(it);
+        if before == Some(it) {
+            return;
+        }
+        let draft = page.drafts.remove(&it).unwrap_or_default();
+        let was = Draft {
+            text: input.read(cx).value().to_string(),
+            answering: std::mem::replace(&mut page.answering, draft.answering),
+        };
+        if let Some(before) = before.filter(|_| !was.text.is_empty()) {
+            page.drafts.insert(before, was);
+        }
+        input.update(cx, |input, cx| input.set_value(draft.text, window, cx));
+    }
+
+    /// Where the keyboard goes on the page of a bot: to what the user writes, if
+    /// the bot takes that.
+    pub(crate) fn focus_bot_page(&self, window: &mut Window, cx: &mut App) {
+        let listens = self.bot_on_page(cx).is_some_and(|bot| bot.listens());
+        if listens {
+            let input = self.bot_page.input.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            window.focus(&self.bot_page.focus, cx);
+        }
+    }
+
+    fn bot_on_page(&self, cx: &App) -> Option<ShownBot> {
+        let MainSelection::Bot(it) = self.main_selection else {
+            return None;
+        };
+        bots::board(cx)?.read(cx).bot(it).cloned()
+    }
+
+    /// Sends the bot what the user has written.
+    fn say_to_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let written = self.bot_page.input.read(cx).value();
+        let text = match said_by_user(&written) {
+            Ok(text) if text.is_empty() => return,
+            Ok(text) => text,
+            Err(e) => {
+                let title = t(L10nKey::BotCannotSend);
+                let why = Notification::error(e.to_string()).title(title);
+                window.push_notification(why, cx);
+                return;
+            }
+        };
+        let what = match self.bot_page.answering.clone() {
+            Some(_) if self.bot_page.answering_late => {
+                window.push_notification(Notification::error(t(L10nKey::BotAnsweringLate)), cx);
+                return;
+            }
+            Some(asked) => asked.answer(None, Some(text)),
+            None => What::Say { text },
+        };
+        if self.tell_bot(what, window, cx) {
+            self.bot_page.answering = None;
+            let input = self.bot_page.input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            // The user wants to see that it is there, and what comes back.
+            self.bot_page.list.scroll_to_end();
+        }
+    }
+
+    /// Whether it is on its way. If not, the user is told.
+    fn tell_bot(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (MainSelection::Bot(it), Some(board)) = (self.main_selection, bots::board(cx)) else {
+            return false;
+        };
+        let told = board.update(cx, |board, cx| board.tell_bot(it, what, cx));
+        if told {
+            self.sync_bot_page(cx);
+        } else {
+            window.push_notification(Notification::error(t(L10nKey::BotCannotSend)), cx);
+        }
+        cx.notify();
+        told
+    }
+
+    /// The user has pressed one of the answers that a question suggests.
+    fn answer_bot(
+        &mut self,
+        id: u64,
+        seq: u64,
+        option: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // It may have become another question under the pointer.
+        let asked = self.bot_page.rows.iter().find_map(|row| match row {
+            Row::Said(m, Answers::Give) if m.id == id && m.seq == seq => Asked::of(m),
+            _ => None,
+        });
+        if let Some(asked) = asked {
+            self.tell_bot(asked.answer(Some(option), None), window, cx);
+        }
     }
 
     /// Back to the tab, if the page is open. For a command that is for a tab or a
@@ -290,7 +536,8 @@ impl Tty7App {
             return;
         };
         if let Some(bot) = board.read(cx).bot(it) {
-            self.bot_page.show(it, bot.messages());
+            let written = !self.bot_page.input.read(cx).value().trim().is_empty();
+            self.bot_page.show(it, bot, written);
         }
     }
 
@@ -343,11 +590,19 @@ impl Tty7App {
         let Some((Some(bot), connected, remote)) = board else {
             return page.child(empty(L10nKey::BotGone)).into_any_element();
         };
-        let page = page.child(self.bot_page_header(&bot, connected, remote, cx));
+        let page = page
+            .child(self.bot_page_header(&bot, connected, remote, cx))
+            .when(self.bot_page.rules_open, |page| {
+                page.children(self.bot_page_rules(&bot, connected, cx))
+            });
+        let composer = self.bot_page_composer(&bot, connected, cx);
         if self.bot_page.rows.is_empty() {
             return match bot.unreadable {
                 Some(_) => page.into_any_element(),
-                None => page.child(empty(L10nKey::BotNothingYet)).into_any_element(),
+                None => page
+                    .child(empty(L10nKey::BotNothingYet))
+                    .children(composer)
+                    .into_any_element(),
             };
         }
         let rows = self.bot_page.rows.clone();
@@ -358,9 +613,13 @@ impl Tty7App {
         let body = gpui::list(list.clone(), move |ix, _window, cx| {
             let row = match rows.get(ix) {
                 Some(Row::Day(at_ms)) => day_row(*at_ms, now_ms, cx),
-                Some(Row::Said(message)) => {
+                Some(Row::Said(message, answers)) => {
                     let open = reasons.contains(&message.id);
-                    said_row(it, message, open, now_ms, &app, cx)
+                    let answers = (*answers, connected);
+                    said_row(it, message, answers, open, now_ms, &app, cx)
+                }
+                Some(Row::User(input, way, question)) => {
+                    user_row(it, input, way, question.as_deref(), &app, cx)
                 }
                 None => div().into_any_element(),
             };
@@ -383,7 +642,196 @@ impl Tty7App {
                 });
             },
         ))
+        .children(composer)
         .into_any_element()
+    }
+
+    /// Where the user writes to the bot, or why they cannot.
+    fn bot_page_composer(
+        &self,
+        bot: &ShownBot,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let area = || {
+            v_flex()
+                .flex_shrink_0()
+                .w_full()
+                .px(px(INSET))
+                .py_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+        };
+        if !bot.listens() {
+            let asks = |m: &Message| m.kind == MessageKind::Ask && m.is_open();
+            return bot.messages().iter().any(asks).then(|| {
+                area()
+                    .debug_selector(|| "bot-page-deaf".into())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t(L10nKey::BotDoesNotListen))
+                    .into_any_element()
+            });
+        }
+        let late = self.bot_page.answering.is_some() && self.bot_page.answering_late;
+        let can_send =
+            connected && !late && !self.bot_page.input.read(cx).value().trim().is_empty();
+        let answering = self.bot_page.answering.as_ref().map(|asked| {
+            let text = t_fmt(L10nKey::BotAnswering, &[("text", &asked.text)]);
+            h_flex()
+                .debug_selector(|| "bot-page-answering".into())
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .text_color(if late { cx.theme().danger } else { muted })
+                .child(div().min_w_0().truncate().child(match late {
+                    true => t(L10nKey::BotAnsweringLate).to_string(),
+                    false => text,
+                }))
+                .child(
+                    div()
+                        .id("bot-page-answering-off")
+                        .debug_selector(|| "bot-page-answering-off".into())
+                        .role(gpui::Role::Button)
+                        .flex_none()
+                        .cursor_pointer()
+                        .child(Icon::new(IconName::Close).size(px(12.)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.bot_page.answering = None;
+                            this.focus_bot_page(window, cx);
+                            cx.notify();
+                        })),
+                )
+        });
+        let send = crate::ui::agent_session::action_button(
+            "bot-page-send",
+            t(L10nKey::BotSend).to_string(),
+            can_send,
+            cx,
+        )
+        .debug_selector(|| "bot-page-send".into())
+        .role(gpui::Role::Button)
+        .when(can_send, |send| {
+            send.on_click(cx.listener(|this, _, window, cx| this.say_to_bot(window, cx)))
+        });
+        let composer = area()
+            .id("bot-page-composer")
+            .debug_selector(|| "bot-page-composer".into())
+            .gap_1()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(rems(TEXT_WIDTH + TIME_WIDTH))
+                    .gap_1()
+                    .children(answering)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(TextInput::new(&self.bot_page.input).small()),
+                            )
+                            .child(send),
+                    ),
+            );
+        Some(composer.into_any_element())
+    }
+
+    /// What the bot goes by, each to be taken back.
+    fn bot_page_rules(
+        &self,
+        bot: &ShownBot,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let rules = bot.bot.as_ref().map(|bot| &bot.rules)?;
+        if rules.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let listens = bot.listens();
+        let row = |ix: usize, rule: &Rule, cx: &mut Context<Self>| {
+            let dropped = bot
+                .is_told(|what| matches!(what, What::Forget { rule: key, .. } if *key == rule.key));
+            let quote = rule.quote.as_ref().map(|quote| {
+                let day = rule.at_ms.map(|at_ms| bots::day(at_ms, bots::now_ms()));
+                let quote = t_fmt(L10nKey::BotRuleQuote, &[("quote", quote)]);
+                let parts: Vec<String> = [Some(quote), day].into_iter().flatten().collect();
+                div().text_xs().text_color(muted).child(parts.join(" · "))
+            });
+            let what = What::Forget {
+                rule: rule.key.clone(),
+                text: rule.text.clone(),
+            };
+            let end = match dropped {
+                true => div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t(L10nKey::BotWaits))
+                    .into_any_element(),
+                // The next rule comes to where one was, and a press that began on
+                // that one is not to end on this.
+                false => small_button(
+                    SharedString::from(format!("bot-rule-drop-{:?}", (&rule.key, &rule.text))),
+                    t(L10nKey::BotForget),
+                    connected,
+                    cx,
+                )
+                .debug_selector(move || format!("bot-rule-drop-{ix}"))
+                .when(connected, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.tell_bot(what.clone(), window, cx);
+                    }))
+                })
+                .into_any_element(),
+            };
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .py_1()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child(rule.text.clone())
+                        .children(quote),
+                )
+                .when(listens, |row| row.child(end))
+        };
+        let rows: Vec<_> = rules
+            .iter()
+            .enumerate()
+            .map(|(ix, rule)| row(ix, rule, cx))
+            .collect();
+        let list = v_flex()
+            .id("bot-page-rules")
+            .debug_selector(|| "bot-page-rules".into())
+            .flex_shrink_0()
+            .w_full()
+            .max_h(rems(18.))
+            .overflow_y_scroll()
+            .px(px(INSET))
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(rems(TEXT_WIDTH + TIME_WIDTH))
+                    .children(rows),
+            );
+        Some(list.into_any_element())
     }
 
     fn bot_page_header(
@@ -410,8 +858,9 @@ impl Tty7App {
                 Some(known) => bots::heard(L10nKey::BotHeard, known.seen_at_ms, now_ms),
                 None => String::new(),
             };
+            let paused = bot.is_paused().then(|| t(L10nKey::BotPaused).to_string());
             let next = known.and_then(|known| known.next.clone());
-            let parts: Vec<String> = [Some(alive), next].into_iter().flatten().collect();
+            let parts: Vec<String> = [Some(alive), paused, next].into_iter().flatten().collect();
             (parts.join(" · "), muted)
         };
         let url = known
@@ -427,6 +876,52 @@ impl Tty7App {
                 .text_color(ink)
                 .child(text)
         };
+        let count = known.map_or(0, |known| known.rules.len());
+        let rules = (count > 0).then(|| {
+            crate::ui::agent_session::action_button(
+                "bot-page-rules-toggle",
+                t_fmt(L10nKey::BotRules, &[("count", &count.to_string())]),
+                true,
+                cx,
+            )
+            .debug_selector(|| "bot-page-rules-toggle".into())
+            .role(gpui::Role::Button)
+            .aria_expanded(self.bot_page.rules_open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bot_page.rules_open = !this.bot_page.rules_open;
+                cx.notify();
+            }))
+        });
+        let pause = known
+            .and_then(|known| known.paused)
+            .filter(|_| bot.listens())
+            .map(|paused| {
+                let told = bot.is_told(|what| matches!(what, What::Pause | What::Resume));
+                let (label, what) = match paused {
+                    _ if told => (L10nKey::BotWaits, None),
+                    true => (L10nKey::BotResume, Some(What::Resume)),
+                    false => (L10nKey::BotPause, Some(What::Pause)),
+                };
+                let what = what.filter(|_| connected);
+                crate::ui::agent_session::action_button(
+                    // A press that began on the one does not end on the other.
+                    if paused {
+                        "bot-page-resume"
+                    } else {
+                        "bot-page-pause"
+                    },
+                    t(label).to_string(),
+                    what.is_some(),
+                    cx,
+                )
+                .debug_selector(|| "bot-page-pause".into())
+                .role(gpui::Role::Button)
+                .when_some(what, |button, what| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.tell_bot(what.clone(), window, cx);
+                    }))
+                })
+            });
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -461,6 +956,8 @@ impl Tty7App {
                         lines.child(line(text, muted))
                     }),
             )
+            .children(rules)
+            .children(pause)
             .when_some(url.filter(|_| elsewhere.is_none()), |header, url| {
                 header.child(
                     crate::ui::agent_session::action_button(
@@ -490,12 +987,184 @@ fn day_row(at_ms: u64, now_ms: u64, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A button in the text, which is less than one of the page.
+fn small_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
+    let hover = cx.theme().secondary;
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .px_2()
+        .py(px(3.))
+        .rounded(crate::ui::rounding::ROW_RADIUS)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .when(!enabled, |b| b.text_color(cx.theme().muted_foreground))
+        .when(enabled, |b| {
+            b.cursor_pointer().hover(move |style| style.bg(hover))
+        })
+        .child(label)
+}
+
+/// What the user said, on the other side of the page.
+fn user_row(
+    it: BotRef,
+    input: &Input,
+    way: &Way,
+    question: Option<&str>,
+    app: &WeakEntity<Tty7App>,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let (said, noted) = match &input.what {
+        What::Say { text } => (Some(text.as_str()), None),
+        What::Answer { option, text, .. } => (option.as_deref().or(text.as_deref()), None),
+        What::Pause => (None, Some(t(L10nKey::BotToldPause).to_string())),
+        What::Resume => (None, Some(t(L10nKey::BotToldResume).to_string())),
+        What::Forget { rule, text } => {
+            let rule = if text.is_empty() { rule } else { text };
+            let noted = t_fmt(L10nKey::BotToldForget, &[("rule", rule)]);
+            (None, Some(noted))
+        }
+    };
+    let state = match way {
+        Way::Taken => None,
+        Way::Waits => Some(t(L10nKey::BotWaits).to_string()),
+        Way::UnderWay => Some(t(L10nKey::BotUnderWay).to_string()),
+        Way::Failed(why) => Some(t_fmt(L10nKey::BotNotSent, &[("error", why)])),
+    };
+    let failed = matches!(way, Way::Failed(_));
+    let ink = if failed { cx.theme().danger } else { muted };
+    let line: Vec<String> = [noted, Some(bots::clock_time(input.at_ms)), state]
+        .into_iter()
+        .flatten()
+        .collect();
+    let id = input.id.clone();
+    let unsent = |key: L10nKey, name: &'static str, again: bool| {
+        let (app, id) = (app.clone(), id.clone());
+        small_button(SharedString::from(format!("{name}-{id}")), t(key), true, cx)
+            .debug_selector(move || name.into())
+            .on_click(move |_, _, cx| {
+                if let Some(board) = bots::board(cx) {
+                    board.update(cx, |board, cx| board.unsent(it, &id, again, cx));
+                }
+                let _ = app.update(cx, |app, cx| app.sync_bot_page(cx));
+            })
+    };
+    let name = SharedString::from(format!("bot-user-{}-{}", it.index(), input.id));
+    v_flex()
+        .debug_selector(|| "bot-user".into())
+        .w_full()
+        .max_w(rems(TEXT_WIDTH + TIME_WIDTH))
+        .items_end()
+        .gap_1()
+        .py_2()
+        .children(question.map(|question| {
+            div()
+                .max_w_full()
+                .truncate()
+                .text_xs()
+                .text_color(muted)
+                .child(t_fmt(L10nKey::BotAnswering, &[("text", question)]))
+        }))
+        .children(said.map(|said| {
+            div()
+                .max_w(rems(TEXT_WIDTH * 0.75))
+                .px_3()
+                .py(px(6.))
+                .rounded(px(10.))
+                .bg(cx.theme().secondary)
+                .text_sm()
+                .child(selectable(name.to_string(), said, cx))
+        }))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(ink)
+                .font_features(tabular())
+                .child(line.join(" · "))
+                .when(failed, |line| {
+                    line.child(unsent(L10nKey::BotSendAgain, "bot-send-again", true))
+                        .child(unsent(L10nKey::BotDropUnsent, "bot-drop-unsent", false))
+                }),
+        )
+        .into_any_element()
+}
+
+/// What a message has to say line by line, and what the bot makes of it.
+fn facts_and_advice(message: &Message, cx: &App) -> Vec<AnyElement> {
+    let muted = cx.theme().muted_foreground;
+    let mut parts = Vec::new();
+    if !message.facts.is_empty() {
+        let lines = message.facts.iter().map(|fact| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(rems(8.))
+                        .text_color(muted)
+                        .child(fact.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_features(tabular())
+                        .child(fact.value.clone()),
+                )
+        });
+        parts.push(
+            v_flex()
+                .debug_selector(|| "bot-facts".into())
+                .w_full()
+                .my_1()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded(crate::ui::rounding::ROW_RADIUS)
+                .border_1()
+                .border_color(cx.theme().border)
+                .children(lines)
+                .into_any_element(),
+        );
+    }
+    if let Some(advice) = &message.advice {
+        parts.push(
+            v_flex()
+                .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t(L10nKey::BotAdvice)),
+                )
+                .child(advice.clone())
+                .into_any_element(),
+        );
+    }
+    parts
+}
+
 fn said_row(
     it: BotRef,
     message: &Message,
+    (answers, connected): (Answers, bool),
     reason_open: bool,
     now_ms: u64,
-    app: &gpui::WeakEntity<Tty7App>,
+    app: &WeakEntity<Tty7App>,
     cx: &App,
 ) -> AnyElement {
     let muted = cx.theme().muted_foreground;
@@ -508,7 +1177,8 @@ fn said_row(
     let labelled = label.is_some();
     let done = message.done_at_ms;
     let label = label.map(|(text, tone)| {
-        let ink = if done.is_some() {
+        let answered = message.kind == MessageKind::Ask && matches!(answers, Answers::None);
+        let ink = if done.is_some() || answered {
             muted
         } else {
             tone.ink(muted, cx)
@@ -592,13 +1262,60 @@ fn said_row(
             .children(message.outcome.as_deref().map(|o| text("outcome", o)))
     });
     // What suggests an answer is of no use once there was one.
-    let options = (done.is_none() && !message.options.is_empty()).then(|| {
-        let options = message.options.join(" / ");
-        div()
-            .text_xs()
-            .text_color(muted)
-            .child(t_fmt(L10nKey::BotSuggests, &[("options", &options)]))
-    });
+    let options = match answers {
+        Answers::None => None,
+        Answers::Read => (!message.options.is_empty()).then(|| {
+            let options = message.options.join(" / ");
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(t_fmt(L10nKey::BotSuggests, &[("options", &options)]))
+                .into_any_element()
+        }),
+        Answers::Give => {
+            let seq = message.seq;
+            let option = |(ix, option): (usize, &String)| {
+                let (app, option) = (app.clone(), option.clone());
+                // With the `seq`: the bot can put another question here while the
+                // button is held down, and the user has not agreed to that one.
+                let name = SharedString::from(format!("bot-option-{id}-{seq}-{ix}"));
+                small_button(name, option.clone(), connected, cx)
+                    .debug_selector(move || format!("bot-option-{ix}"))
+                    .when(connected, |button| {
+                        button.on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |app, cx| {
+                                app.answer_bot(id, seq, option.clone(), window, cx);
+                            });
+                        })
+                    })
+            };
+            let own = {
+                let (app, asked) = (app.clone(), Asked::of(message));
+                let name = SharedString::from(format!("bot-answer-own-{id}-{seq}"));
+                small_button(name, t(L10nKey::BotAnswerOwn), true, cx)
+                    .debug_selector(|| "bot-answer-own".into())
+                    .text_color(muted)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |app, cx| {
+                            app.bot_page.answering = asked.clone();
+                            app.bot_page.answering_late = false;
+                            app.focus_bot_page(window, cx);
+                            cx.notify();
+                        });
+                    })
+            };
+            Some(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .py_1()
+                    .children(message.options.iter().enumerate().map(option))
+                    .child(own)
+                    .into_any_element(),
+            )
+        }
+    };
     h_flex()
         .id(("bot-said", id))
         .debug_selector(move || format!("bot-said-{id}"))
@@ -609,7 +1326,7 @@ fn said_row(
         .child(
             div()
                 .flex_none()
-                .w(rems(3.))
+                .w(rems(TIME_WIDTH))
                 .text_xs()
                 // Next to the label, or else to the text, whose lines are higher.
                 .line_height(rems(if labelled { 1.25 } else { 1.4 }))
@@ -626,6 +1343,7 @@ fn said_row(
                 .text_sm()
                 .children(label)
                 .child(text("text", &message.text))
+                .children(facts_and_advice(message, cx))
                 .children(options)
                 .children(ended)
                 .children(reason),
@@ -651,7 +1369,7 @@ mod tests {
     use crate::ui::app::quit_gpui_tests::{Win, launch, open_window};
     use crate::ui::bots::tests::{say, take_told, wait_until};
     use gpui::{Modifiers, TestAppContext};
-    use tty7_core::core::bots::{BOTS_DIR, Store};
+    use tty7_core::core::bots::{BOTS_DIR, Fact, INBOX_DIR, Said, StateChange, Store};
     use tty7_core::host::HostId;
 
     #[test]
@@ -714,14 +1432,17 @@ mod tests {
             key: None,
             kind: MessageKind::Tell,
             text: "x".into(),
+            facts: Vec::new(),
+            advice: None,
             options: Vec::new(),
             because: None,
+            reference: None,
             done_at_ms: None,
             outcome: None,
         };
         let now = 1_800_000_000_000;
         let messages = [said(1, now), said(2, now), said(3, now + day)];
-        let rows = rows(&messages);
+        let rows = rows(&bots::tests::shown(messages.to_vec()));
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0], Row::Day(now));
         assert_eq!(rows[3], Row::Day(now + day));
@@ -733,12 +1454,15 @@ mod tests {
         let config_dir = crate::core::config::config_dir_path().expect("a directory");
         let _ = std::fs::remove_dir_all(config_dir.join(BOTS_DIR));
         let store = Store::new(&config_dir);
-        let said = tty7_core::core::bots::Said {
+        let said = Said {
             kind: MessageKind::Tell,
             key: Some("a".into()),
             text: "One is in".into(),
+            facts: Vec::new(),
+            advice: None,
             options: Vec::new(),
             because: Some("A mail came".into()),
+            reference: None,
         };
         let id = "invoice".parse().expect("an id");
         store.say(&id, said, bots::now_ms()).expect("filed");
@@ -789,7 +1513,7 @@ mod tests {
     /// there were midnights.
     fn said(app: &gpui::Entity<Tty7App>, cx: &App) -> usize {
         let rows = &app.read(cx).bot_page.rows;
-        let is_said = |row: &&Row| matches!(row, Row::Said(_));
+        let is_said = |row: &&Row| matches!(row, Row::Said(..));
         rows.iter().filter(is_said).count()
     }
 
@@ -958,8 +1682,8 @@ mod tests {
             app.read_with(&win.vcx, |app, _| assert!(app.document_front().is_none()));
             // Nothing lies over it that would take the click.
             let id = app.read_with(&win.vcx, |app, _| match &app.bot_page.rows[1] {
-                Row::Said(message) => message.id,
-                Row::Day(_) => unreachable!("one day has one row"),
+                Row::Said(message, _) => message.id,
+                _ => unreachable!("one day has one row"),
             });
             click(&mut win, format!("bot-reason-{id}").leak());
             let text = format!("bot-reason-text-{id}").leak();
@@ -1086,5 +1810,363 @@ mod tests {
                 assert_eq!(app.main_selection(), MainSelection::Tab);
             })
         });
+    }
+
+    /// Has the bot ask for what the user says, and say this.
+    fn listens(win: &mut Win, store: &Store, it: BotRef, said: Said) {
+        let id = "invoice".parse().expect("an id");
+        store.listen(&id, bots::now_ms()).expect("noted");
+        let (message, _) = store.say(&id, said, bots::now_ms()).expect("filed");
+        wait_until(&mut win.vcx, "it is known", |cx| {
+            let bot = bots::board(cx).expect("there").read(cx).bot(it).cloned();
+            bot.is_some_and(|bot| bot.listens() && bot.messages().contains(&message))
+        });
+        draw(win);
+    }
+
+    fn card(key: &str, options: &[&str]) -> Said {
+        Said {
+            kind: MessageKind::Ask,
+            key: Some(key.into()),
+            text: "Approve?\nAll of it.".into(),
+            facts: vec![Fact {
+                label: "Bills".into(),
+                value: "6".into(),
+            }],
+            advice: Some("Fine by me".into()),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            because: None,
+            reference: Some("v1".into()),
+        }
+    }
+
+    /// What has arrived where the bot looks, once that are so many.
+    fn arrived(win: &mut Win, store: &Store, count: usize) -> Vec<What> {
+        let id = "invoice".parse().expect("an id");
+        let waiting = || store.waiting(&id).expect("read").0;
+        wait_until(&mut win.vcx, "it arrives", |_| waiting().len() == count);
+        draw(win);
+        waiting().into_iter().map(|input| input.what).collect()
+    }
+
+    #[gpui::test]
+    fn a_button_under_a_question_answers_it(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(
+            &mut win,
+            &store,
+            it,
+            card("k", &["Approve", "Send it back"]),
+        );
+        open(&mut win, it);
+        let open_now = |win: &Win| {
+            win.vcx.read(|cx| {
+                let board = bots::board(cx).expect("there").read(cx);
+                board.bot(it).expect("there").open()
+            })
+        };
+        assert_eq!(open_now(&win), 2);
+        assert!(win.vcx.debug_bounds("bot-facts").is_some());
+
+        click(&mut win, "bot-option-1");
+        assert!(win.vcx.debug_bounds("bot-option-1").is_none(), "only once");
+        assert!(win.vcx.debug_bounds("bot-user").is_some());
+        assert_eq!(open_now(&win), 1, "the user has nothing to do about it");
+        let answers = arrived(&mut win, &store, 1);
+        let What::Answer {
+            key,
+            reference,
+            option,
+            text,
+            ..
+        } = &answers[0]
+        else {
+            panic!("{answers:?}");
+        };
+        assert_eq!((key.as_str(), reference.as_deref()), ("k", Some("v1")));
+        assert_eq!((option.as_deref(), text), (Some("Send it back"), &None));
+
+        // Another card in its place wants another answer. What was said is still
+        // about the one before.
+        let other = Said {
+            text: "And now?".into(),
+            reference: Some("v2".into()),
+            ..card("k", &["Approve", "Send it back"])
+        };
+        listens(&mut win, &store, it, other);
+        assert_eq!(open_now(&win), 2);
+        assert!(win.vcx.debug_bounds("bot-option-1").is_some());
+        let about = win.app.read_with(&win.vcx, |app, _| {
+            app.bot_page.rows.iter().find_map(|row| match row {
+                Row::User(_, _, about) => about.clone(),
+                _ => None,
+            })
+        });
+        assert_eq!(about.as_deref(), Some("Approve?"));
+    }
+
+    /// Presses the button, has `then` happen, and lets go where that button is
+    /// still, or another one by now.
+    fn hold(win: &mut Win, selector: &'static str, then: impl FnOnce(&mut Win)) {
+        let bounds = |win: &mut Win| win.vcx.debug_bounds(selector).expect(selector);
+        let at = bounds(win).center();
+        let (button, no_keys) = (gpui::MouseButton::Left, Modifiers::none());
+        win.vcx.simulate_mouse_down(at, button, no_keys);
+        draw(win);
+        then(win);
+        assert!(bounds(win).contains(&at), "there is no button here now");
+        win.vcx.simulate_mouse_up(at, button, no_keys);
+        draw(win);
+    }
+
+    /// To approve 5 is not to approve 500.
+    #[gpui::test]
+    fn a_button_is_of_the_question_that_it_was_pressed_under(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        let of = |sum: &str| Said {
+            text: format!("Approve {sum}?"),
+            ..card("k", &["Approve"])
+        };
+        listens(&mut win, &store, it, of("5"));
+        open(&mut win, it);
+        let told = |win: &Win| {
+            win.vcx.read(|cx| {
+                let bot = bots::board(cx).expect("there").read(cx).bot(it).cloned();
+                bot.expect("there").is_told(|_| true)
+            })
+        };
+        hold(&mut win, "bot-option-0", |win| {
+            listens(win, &store, it, of("500"));
+        });
+        assert!(!told(&win));
+        hold(&mut win, "bot-option-0", |win| {
+            let news = Said {
+                kind: MessageKind::Tell,
+                text: "One more is in".into(),
+                ..card("z", &[])
+            };
+            listens(win, &store, it, news);
+        });
+        assert!(told(&win), "it is the same question");
+    }
+
+    /// Nor does what was written for a question go out as something else.
+    #[gpui::test]
+    fn an_answer_that_comes_too_late_is_not_sent(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &["Approve"]));
+        open(&mut win, it);
+        click(&mut win, "bot-answer-own");
+        win.vcx.simulate_input("fine");
+        let other = Said {
+            text: "Approve 500?".into(),
+            ..card("k", &["Approve"])
+        };
+        listens(&mut win, &store, it, other);
+        win.vcx.simulate_keystrokes("enter");
+        click(&mut win, "bot-page-send");
+        let page = |win: &Win| {
+            win.app.read_with(&win.vcx, |app, cx| {
+                let page = &app.bot_page;
+                let sent = page.rows.iter().any(|row| matches!(row, Row::User(..)));
+                (page.input.read(cx).value().trim().to_string(), sent)
+            })
+        };
+        assert_eq!(page(&win), ("fine".into(), false));
+
+        click(&mut win, "bot-answer-own");
+        win.vcx.simulate_keystrokes("enter");
+        draw(&mut win);
+        assert!(matches!(&arrived(&mut win, &store, 1)[0],
+            What::Answer { asked, .. } if asked == "Approve 500?"));
+        assert_eq!(page(&win), (String::new(), true));
+    }
+
+    #[gpui::test]
+    fn what_the_user_writes_goes_to_the_bot_or_answers_its_question(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        open(&mut win, it);
+        assert!(win.vcx.debug_bounds("bot-page-composer").is_none());
+        assert!(win.vcx.debug_bounds("bot-page-deaf").is_some());
+
+        listens(&mut win, &store, it, card("k", &[]));
+        let app = win.app.clone();
+        win.vcx
+            .update(|window, cx| app.update(cx, |app, cx| app.focus_active(window, cx)));
+        draw(&mut win);
+        win.vcx.simulate_input("Leave X alone");
+        win.vcx.simulate_keystrokes("shift-enter");
+        win.vcx.simulate_input("please");
+        win.vcx.simulate_keystrokes("enter");
+        draw(&mut win);
+        let said = What::Say {
+            text: "Leave X alone\nplease".into(),
+        };
+        assert_eq!(arrived(&mut win, &store, 1), [said]);
+        let written =
+            |win: &Win| app.read_with(&win.vcx, |app, cx| app.bot_page.input.read(cx).value());
+        assert_eq!(written(&win), "");
+        win.vcx.simulate_keystrokes("enter");
+        draw(&mut win);
+
+        let own: &'static str = "bot-answer-own";
+        click(&mut win, own);
+        assert!(win.vcx.debug_bounds("bot-page-answering").is_some());
+        win.vcx.simulate_input("Only half");
+        click(&mut win, "bot-page-send");
+        let answers = arrived(&mut win, &store, 2);
+        assert!(
+            matches!(&answers[1], What::Answer { key, option: None, text: Some(text), .. }
+                if key == "k" && text == "Only half"),
+            "{answers:?}"
+        );
+        assert!(win.vcx.debug_bounds("bot-page-answering").is_none());
+        assert_eq!(selection(&win), MainSelection::Bot(it));
+        win.vcx.simulate_keystrokes("escape");
+        draw(&mut win);
+        assert_eq!(selection(&win), MainSelection::Tab);
+    }
+
+    #[gpui::test]
+    fn what_was_written_to_one_bot_is_not_sent_to_another(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &[]));
+        say(&store, "mail", MessageKind::Tell, "a", "Hello");
+        store
+            .listen(&"mail".parse().expect("an id"), bots::now_ms())
+            .expect("noted");
+        let mut mail = None;
+        wait_until(&mut win.vcx, "both are known", |cx| {
+            let board = bots::board(cx).expect("there");
+            let bots = board.read(cx).bots(HostId::LOCAL).to_vec();
+            mail = bots
+                .iter()
+                .find(|b| b.name() == "mail" && b.listens())
+                .map(|b| b.it);
+            mail.is_some()
+        });
+        let mail = mail.expect("there");
+        let app = win.app.clone();
+        let written = |win: &Win| {
+            app.read_with(&win.vcx, |app, cx| {
+                let page = &app.bot_page;
+                (
+                    page.input.read(cx).value().to_string(),
+                    page.answering.is_some(),
+                )
+            })
+        };
+        open(&mut win, it);
+        click(&mut win, "bot-answer-own");
+        win.vcx.simulate_input("half a");
+        open(&mut win, mail);
+        assert_eq!(written(&win), (String::new(), false));
+        win.vcx.simulate_input("hi");
+        open(&mut win, it);
+        assert_eq!(written(&win), ("half a".into(), true));
+        win.vcx.simulate_keystrokes("escape");
+        draw(&mut win);
+        open(&mut win, it);
+        assert_eq!(written(&win).0, "half a", "also from the tab and back");
+        open(&mut win, mail);
+        assert_eq!(written(&win), ("hi".into(), false));
+    }
+
+    #[gpui::test]
+    fn a_bot_is_paused_and_a_rule_dropped_once_it_has_heard(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &[]));
+        open(&mut win, it);
+        for selector in ["bot-page-pause", "bot-page-rules-toggle"] {
+            assert!(win.vcx.debug_bounds(selector).is_none(), "{selector}");
+        }
+        let id = "invoice".parse().expect("an id");
+        let state = |win: &mut Win, paused: bool, rules: Vec<Rule>| {
+            let change = StateChange {
+                paused: Some(paused),
+                rules: Some(rules.clone()),
+                ..Default::default()
+            };
+            store.state(&id, change, bots::now_ms()).expect("noted");
+            wait_until(&mut win.vcx, "it is known", |cx| {
+                let board = bots::board(cx).expect("there").read(cx);
+                let bot = board.bot(it).expect("there").bot.clone().expect("read");
+                bot.paused == Some(paused) && bot.rules == rules
+            });
+            draw(win);
+        };
+        let rule = |key: &str| Rule {
+            key: key.into(),
+            text: "Leave X alone".into(),
+            quote: Some("no more X".into()),
+            at_ms: Some(bots::now_ms()),
+        };
+        let (x, y) = (rule("x"), rule("y"));
+        state(&mut win, false, vec![y, x.clone()]);
+        click(&mut win, "bot-page-rules-toggle");
+        hold(&mut win, "bot-rule-drop-0", |win| {
+            state(win, false, vec![x.clone()]);
+        });
+        hold(&mut win, "bot-page-pause", |win| {
+            state(win, true, vec![x.clone()]);
+        });
+        state(&mut win, false, vec![x]);
+        let waiting = store.waiting(&id).expect("read").0;
+        assert_eq!(waiting, [], "what was pressed is not there now");
+        click(&mut win, "bot-rule-drop-0");
+        assert!(win.vcx.debug_bounds("bot-rule-drop-0").is_none());
+        click(&mut win, "bot-page-pause");
+        click(&mut win, "bot-page-pause");
+        let told = arrived(&mut win, &store, 2);
+        assert!(matches!(&told[0], What::Forget { rule, .. } if rule == "x"));
+        assert_eq!(told[1], What::Pause, "and that once");
+
+        let ids: Vec<String> = store
+            .waiting(&id)
+            .expect("read")
+            .0
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        store.take(&id, &ids, bots::now_ms()).expect("taken");
+        state(&mut win, true, Vec::new());
+        assert!(win.vcx.debug_bounds("bot-page-rules").is_none());
+        click(&mut win, "bot-page-pause");
+        assert_eq!(arrived(&mut win, &store, 1), [What::Resume]);
+    }
+
+    /// The disk over there may be full, or the bot just removed.
+    #[gpui::test]
+    fn what_could_not_be_sent_is_there_to_try_again(cx: &mut TestAppContext) {
+        let (mut win, store, it) = window_with_a_bot(cx);
+        listens(&mut win, &store, it, card("k", &["Yes"]));
+        open(&mut win, it);
+        let id = "invoice".parse().expect("an id");
+        let inbox = store.dir_of(&id).join(INBOX_DIR);
+        std::fs::remove_dir(&inbox).expect("removed");
+        click(&mut win, "bot-option-0");
+        let app = win.app.clone();
+        let failed = |app: &Tty7App| {
+            let rows = app.bot_page.rows.iter();
+            rows.filter(|row| matches!(row, Row::User(_, Way::Failed(_), _)))
+                .count()
+        };
+        wait_until(&mut win.vcx, "it fails", |cx| failed(app.read(cx)) == 1);
+        draw(&mut win);
+        let option = win.vcx.debug_bounds("bot-option-0");
+        assert!(option.is_some(), "the question is still not answered");
+
+        std::fs::create_dir(&inbox).expect("made");
+        click(&mut win, "bot-send-again");
+        assert_eq!(arrived(&mut win, &store, 1).len(), 1);
+        wait_until(&mut win.vcx, "it is there", |cx| failed(app.read(cx)) == 0);
+
+        listens(&mut win, &store, it, card("k2", &["No"]));
+        std::fs::remove_dir_all(&inbox).expect("removed");
+        click(&mut win, "bot-option-0");
+        wait_until(&mut win.vcx, "it fails", |cx| failed(app.read(cx)) == 1);
+        draw(&mut win);
+        click(&mut win, "bot-drop-unsent");
+        assert_eq!(app.read_with(&win.vcx, |app, _| failed(app)), 0);
     }
 }

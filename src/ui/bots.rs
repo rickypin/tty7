@@ -11,6 +11,7 @@
 //!
 //! [`Tty7App::bots_here`]: crate::ui::app::Tty7App::bots_here
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,9 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, WeakEntity};
 use serde::de::DeserializeOwned;
 use tty7_core::core::bots::{
-    BOT_FILE, BOTS_DIR, Bot, BotId, FILE_VERSION, MAX_FILE_BYTES, MESSAGES_FILE, Message,
-    MessageKind, Messages, READ_FILE, Read, parse,
+    BOT_FILE, BOTS_DIR, Bot, BotId, Entry, FILE_VERSION, INBOX_DIR, Input, MAX_FILE_BYTES,
+    MAX_INPUT_BYTES, MAX_WAITING, MESSAGES_FILE, Message, MessageKind, Messages, READ_FILE, Read,
+    What, conversation, parse,
 };
 use tty7_core::host::{Host, HostId, MTime, SharedHost, WatchSub};
 
@@ -74,9 +76,14 @@ pub(crate) struct ShownBot {
     pub(crate) id: BotId,
     /// `None` until its `bot.json` could be read once.
     pub(crate) bot: Option<Bot>,
-    /// By their `seq`. `None` until they could be read once.
-    messages: Option<Arc<Vec<Message>>>,
+    /// `None` until they could be read once.
+    messages: Option<Arc<Messages>>,
     stamp: Option<Stamp>,
+    /// What the user has said and the bot has not taken, on this computer or
+    /// another.
+    waiting: Arc<Vec<Input>>,
+    /// What was said on this computer and is not known to have arrived.
+    outgoing: Vec<Outgoing>,
     /// How far the user has read: the highest `seq` of it.
     pub(crate) read: u64,
     /// Whether [`Self::read`] is on disk over there, too.
@@ -85,6 +92,39 @@ pub(crate) struct ShownBot {
     pub(crate) unreadable: Option<String>,
     /// It should have been heard of again by the time it was read.
     pub(crate) lost: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Outgoing {
+    input: Input,
+    state: Sending,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Sending {
+    UnderWay,
+    /// It is in the inbox since then. Reading that again tells the rest.
+    There(Instant),
+    /// Why not. The user can have it tried again.
+    Failed(String),
+}
+
+/// How far something that the user has said has come.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Way {
+    UnderWay,
+    Failed(String),
+    /// The bot is to take it yet.
+    Waits,
+    Taken,
+}
+
+/// What is known of a bot from the last time.
+#[derive(Clone)]
+struct Known {
+    stamp: Stamp,
+    messages: Arc<Messages>,
+    waiting: Arc<Vec<Input>>,
 }
 
 /// What tells that a file is still the one that was read.
@@ -99,16 +139,77 @@ impl ShownBot {
     }
 
     pub(crate) fn messages(&self) -> &[Message] {
-        self.messages.as_deref().map_or(&[], Vec::as_slice)
+        self.messages.as_deref().map_or(&[], |file| &file.messages)
+    }
+
+    fn taken(&self) -> &[Input] {
+        self.messages.as_deref().map_or(&[], |file| &file.taken)
+    }
+
+    /// All that the user has said to it, and how far that has come.
+    fn inputs(&self) -> impl Iterator<Item = (&Input, Way)> {
+        let taken = self.taken().iter().map(|input| (input, Way::Taken));
+        let waiting = self.waiting.iter().map(|input| (input, Way::Waits));
+        let outgoing = self.outgoing.iter().map(|out| {
+            let way = match &out.state {
+                Sending::UnderWay => Way::UnderWay,
+                Sending::There(_) => Way::Waits,
+                Sending::Failed(why) => Way::Failed(why.clone()),
+            };
+            (&out.input, way)
+        });
+        taken.chain(waiting).chain(outgoing)
+    }
+
+    /// Both sides of what was said, in its order.
+    pub(crate) fn conversation(&self) -> Vec<(Entry<'_>, Option<Way>)> {
+        let ways: HashMap<&str, Way> = self
+            .inputs()
+            .map(|(input, way)| (input.id.as_str(), way))
+            .collect();
+        let inputs = self.inputs().map(|(input, _)| input);
+        conversation(self.messages(), inputs)
+            .into_iter()
+            .map(|entry| {
+                let way = match entry {
+                    Entry::Bot(_) => None,
+                    Entry::User(input) => ways.get(input.id.as_str()).cloned(),
+                };
+                (entry, way)
+            })
+            .collect()
+    }
+
+    /// Whether the user has answered this question, as it stands. The bot may
+    /// not have taken the answer yet.
+    pub(crate) fn is_answered(&self, message: &Message) -> bool {
+        self.inputs()
+            .any(|(input, way)| !matches!(way, Way::Failed(_)) && input.answers(message))
+    }
+
+    /// Whether the user can say anything to it at all.
+    pub(crate) fn listens(&self) -> bool {
+        self.bot.as_ref().is_some_and(|bot| bot.listens)
+    }
+
+    /// What the user has told it and it has not taken, of what `wanted` picks.
+    pub(crate) fn is_told(&self, wanted: impl Fn(&What) -> bool) -> bool {
+        self.inputs()
+            .any(|(input, way)| matches!(way, Way::UnderWay | Way::Waits) && wanted(&input.what))
     }
 
     fn last_seq(&self) -> u64 {
         self.messages().last().map_or(0, |m| m.seq)
     }
 
+    /// Whether this one waits for the user.
+    fn wants(&self, message: &Message) -> bool {
+        message.is_open() && !self.is_answered(message)
+    }
+
     /// How many messages wait for the user.
     pub(crate) fn open(&self) -> usize {
-        self.messages().iter().filter(|m| m.is_open()).count()
+        self.messages().iter().filter(|m| self.wants(m)).count()
     }
 
     fn newest(&self, wanted: impl Fn(&Message) -> bool) -> Option<&Message> {
@@ -124,7 +225,7 @@ impl ShownBot {
             open: self.open(),
             unread: false,
         };
-        let open = |kind: MessageKind| self.newest(|m| m.is_open() && m.kind == kind);
+        let open = |kind: MessageKind| self.newest(|m| m.kind == kind && self.wants(m));
         if self.unreadable.is_some() {
             return of(t(L10nKey::BotUnreadable).to_string(), BotTone::Broken);
         }
@@ -138,6 +239,15 @@ impl ShownBot {
             let text = t_fmt(L10nKey::BotAsks, &[("text", &first_line(&ask.text))]);
             return of(text, BotTone::Waits);
         }
+        let next = self.bot.as_ref().and_then(|bot| bot.next.as_deref());
+        if self.is_paused() {
+            let paused = t(L10nKey::BotPaused).to_string();
+            let parts: Vec<&str> = [Some(paused.as_str()), next]
+                .into_iter()
+                .flatten()
+                .collect();
+            return of(parts.join(" · "), BotTone::Quiet);
+        }
         if let Some(news) = self.newest(|m| m.seq > self.read && m.done_at_ms.is_none()) {
             return BotLine {
                 unread: true,
@@ -147,11 +257,15 @@ impl ShownBot {
         let Some(bot) = &self.bot else {
             return of(String::new(), BotTone::Quiet);
         };
-        let text = match &bot.next {
-            Some(next) => next.clone(),
+        let text = match next {
+            Some(next) => next.to_string(),
             None => heard(L10nKey::BotHeard, bot.seen_at_ms, now_ms),
         };
         of(text, BotTone::Quiet)
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.bot.as_ref().and_then(|bot| bot.paused) == Some(true)
     }
 
     pub(crate) fn lost_text(&self, now_ms: u64) -> String {
@@ -192,7 +306,7 @@ pub(crate) fn heard(key: L10nKey, at_ms: u64, now_ms: u64) -> String {
     t_fmt(key, &[("time", &moment(at_ms, now_ms))])
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -260,8 +374,11 @@ struct OnDisk {
 
 struct Files {
     bot: Bot,
-    messages: Arc<Vec<Message>>,
+    messages: Arc<Messages>,
     stamp: Option<Stamp>,
+    waiting: Arc<Vec<Input>>,
+    /// Whether that is all that there is. If not, one that is missing may be there.
+    all_waiting: bool,
     read: Read,
 }
 
@@ -269,11 +386,7 @@ struct Files {
 /// are not fetched again while their file is the same.
 ///
 /// `Err` says nothing about the bots, only that the machine did not answer.
-fn read_all(
-    host: &dyn Host,
-    dir: &Path,
-    known: &HashMap<BotId, (Stamp, Arc<Vec<Message>>)>,
-) -> io::Result<Vec<OnDisk>> {
+fn read_all(host: &dyn Host, dir: &Path, known: &HashMap<BotId, Known>) -> io::Result<Vec<OnDisk>> {
     let entries = match host.read_dir(dir, None) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -300,27 +413,30 @@ fn read_all(
     Ok(bots)
 }
 
-fn read_one(
-    host: &dyn Host,
-    dir: &Path,
-    known: Option<&(Stamp, Arc<Vec<Message>>)>,
-) -> io::Result<Option<Files>> {
+fn read_one(host: &dyn Host, dir: &Path, known: Option<&Known>) -> io::Result<Option<Files>> {
     let Some(bot) = read_file::<Bot>(host, dir, BOT_FILE)? else {
         return Ok(None);
+    };
+    // Before the messages: a bot that takes one notes it there, and only then
+    // removes it here. The other way round it could be in neither.
+    let (mut waiting, all_waiting) = match bot.listens {
+        true => read_inbox(host, &host.join(dir, INBOX_DIR), known)?,
+        false => (Vec::new(), true),
     };
     let stamp = match host.stat(&host.join(dir, MESSAGES_FILE)) {
         Ok(meta) => Some((meta.len, meta.mtime)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let same = known.filter(|(was, _)| was.1.is_some() && stamp == Some(*was));
+    let same = known.filter(|known| known.stamp.1.is_some() && stamp == Some(known.stamp));
     let messages = match same {
-        Some((_, messages)) => messages.clone(),
+        Some(known) => known.messages.clone(),
         None => {
             let file: Option<Messages> = read_file(host, dir, MESSAGES_FILE)?;
-            Arc::new(file.unwrap_or_default().messages)
+            Arc::new(file.unwrap_or_default())
         }
     };
+    waiting.retain(|input| !messages.taken.iter().any(|taken| taken.id == input.id));
     // Only this app writes it, and what it says is worth no more than a dot.
     let read = match read_file(host, dir, READ_FILE) {
         Ok(read) => read.unwrap_or_default(),
@@ -331,8 +447,53 @@ fn read_one(
         bot,
         messages,
         stamp,
+        waiting: Arc::new(waiting),
+        all_waiting,
         read,
     }))
+}
+
+/// What waits in the inbox `dir`, and whether that is all of it. The files there
+/// are never changed, so each is fetched once.
+fn read_inbox(
+    host: &dyn Host,
+    dir: &Path,
+    known: Option<&Known>,
+) -> io::Result<(Vec<Input>, bool)> {
+    let entries = match host.read_dir(dir, None) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), true)),
+        Err(e) => return Err(e),
+    };
+    let mut waiting = Vec::new();
+    let mut left_out = 0;
+    let ids = entries.iter().filter_map(|e| Input::id_of_file(&e.name));
+    let mut ids: Vec<&str> = ids.collect();
+    let before = |id: &str| known.and_then(|known| known.waiting.iter().find(|i| i.id == id));
+    // Those that are known, so that they stay so, and then the latest: the ids of
+    // an app begin with their time.
+    ids.sort_unstable_by_key(|id| (before(id).is_none(), Reverse(*id)));
+    for id in ids {
+        if waiting.len().max(left_out) >= 2 * MAX_WAITING {
+            return Ok((waiting, false));
+        }
+        if let Some(input) = before(id) {
+            waiting.push(input.clone());
+            continue;
+        }
+        let path = host.join(dir, &format!("{id}.json"));
+        let read = host.read_file(&path, MAX_INPUT_BYTES);
+        match read.and_then(|bytes| Input::from_file(id, &bytes)) {
+            Ok(input) => waiting.push(input),
+            Err(e) if no_answer(e.kind()) => return Err(e),
+            // The bot has just taken it, or a newer app has written it.
+            Err(e) => {
+                left_out += 1;
+                log::debug!("bots: {} is left out: {e}", path.display());
+            }
+        }
+    }
+    Ok((waiting, true))
 }
 
 fn read_file<T: DeserializeOwned>(
@@ -435,11 +596,21 @@ struct Lost {
     told: bool,
 }
 
+/// What makes a bot this one and no other.
+#[derive(Clone, PartialEq)]
+struct Place {
+    host: HostId,
+    /// Where the bots of `host` are. It can have others, with the same names, in
+    /// another directory.
+    dir: PathBuf,
+    id: BotId,
+}
+
 #[derive(Default)]
 pub(crate) struct BotBoard {
     machines: HashMap<HostId, Machine>,
     /// Each bot there was, by its [`BotRef`].
-    refs: Vec<(HostId, BotId)>,
+    refs: Vec<Place>,
 }
 
 struct Shared(Entity<BotBoard>);
@@ -471,12 +642,11 @@ impl BotBoard {
 
     /// `None` once it is gone.
     pub(crate) fn bot(&self, it: BotRef) -> Option<&ShownBot> {
-        let (host, id) = self.refs.get(it.0 as usize)?;
-        self.bots(*host).iter().find(|bot| bot.id == *id)
+        self.bots(self.host_of(it)?).iter().find(|bot| bot.it == it)
     }
 
     pub(crate) fn host_of(&self, it: BotRef) -> Option<HostId> {
-        self.refs.get(it.0 as usize).map(|(host, _)| *host)
+        self.refs.get(it.0 as usize).map(|place| place.host)
     }
 
     /// Whether what is known of this machine's bots is kept up to date.
@@ -522,14 +692,12 @@ impl BotBoard {
         }
     }
 
-    fn intern(refs: &mut Vec<(HostId, BotId)>, host: HostId, id: &BotId) -> BotRef {
-        let at = refs
-            .iter()
-            .position(|(h, i)| *h == host && i == id)
-            .unwrap_or_else(|| {
-                refs.push((host, id.clone()));
-                refs.len() - 1
-            });
+    fn intern(refs: &mut Vec<Place>, place: Place) -> BotRef {
+        let known = refs.iter().position(|other| *other == place);
+        let at = known.unwrap_or_else(|| {
+            refs.push(place);
+            refs.len() - 1
+        });
         BotRef(at as u32)
     }
 
@@ -538,6 +706,8 @@ impl BotBoard {
         &mut self,
         host: HostId,
         disk: Vec<OnDisk>,
+        // When it began to be read.
+        since: Instant,
         now_ms: u64,
         now: Instant,
         cx: &mut Context<Self>,
@@ -549,11 +719,25 @@ impl BotBoard {
         let mut bots = Vec::with_capacity(disk.len());
         for OnDisk { id, files } in disk {
             let before = machine.bots.iter().find(|bot| bot.id == id);
-            let it = Self::intern(&mut self.refs, host, &id);
+            let place = Place {
+                host,
+                dir: machine.read_in.clone().unwrap_or_default(),
+                id: id.clone(),
+            };
+            let it = Self::intern(&mut self.refs, place);
             let shown = match files {
                 Ok(files) => {
                     let read = before.map_or(0, |b| b.read).max(files.read.seq);
+                    let mut outgoing = before.map_or_else(Vec::new, |b| b.outgoing.clone());
+                    outgoing.retain(|out| {
+                        let mut there = files.waiting.iter().chain(&files.messages.taken);
+                        let gone = files.all_waiting
+                            && matches!(out.state, Sending::There(at) if at < since);
+                        !gone && !there.any(|input| input.id == out.input.id)
+                    });
                     ShownBot {
+                        waiting: files.waiting,
+                        outgoing,
                         it,
                         lost: files.bot.is_overdue(now_ms),
                         bot: Some(files.bot),
@@ -580,6 +764,8 @@ impl BotBoard {
                             bot: None,
                             messages: None,
                             stamp: None,
+                            waiting: Arc::default(),
+                            outgoing: Vec::new(),
                             read: 0,
                             read_kept: true,
                             unreadable: Some(why),
@@ -631,11 +817,7 @@ impl BotBoard {
 
     /// The user has seen what this bot has said, up to the message `seq`.
     pub(crate) fn mark_read(&mut self, it: BotRef, seq: u64, cx: &mut Context<Self>) {
-        let Some((host, id)) = self.refs.get(it.0 as usize).cloned() else {
-            return;
-        };
-        let bots = self.machines.get_mut(&host).map(|m| &mut m.bots);
-        let Some(bot) = bots.and_then(|bots| bots.iter_mut().find(|b| b.id == id)) else {
+        let (Some(host), Some(bot)) = (self.host_of(it), self.bot_mut(it)) else {
             return;
         };
         let seq = seq.min(bot.last_seq());
@@ -709,11 +891,111 @@ impl BotBoard {
         );
     }
 
-    fn known(&self, host: HostId) -> HashMap<BotId, (Stamp, Arc<Vec<Message>>)> {
+    fn known(&self, host: HostId) -> HashMap<BotId, Known> {
+        let known = |bot: &ShownBot| {
+            Some(Known {
+                stamp: bot.stamp?,
+                messages: bot.messages.clone()?,
+                waiting: bot.waiting.clone(),
+            })
+        };
         self.bots(host)
             .iter()
-            .filter_map(|bot| Some((bot.id.clone(), (bot.stamp?, bot.messages.clone()?))))
+            .filter_map(|bot| Some((bot.id.clone(), known(bot)?)))
             .collect()
+    }
+
+    fn bot_mut(&mut self, it: BotRef) -> Option<&mut ShownBot> {
+        let host = self.host_of(it)?;
+        let bots = &mut self.machines.get_mut(&host)?.bots;
+        bots.iter_mut().find(|bot| bot.it == it)
+    }
+
+    /// Says `what` to the bot, for the user. `false` if there is no way to at the
+    /// moment, and nothing has happened then.
+    pub(crate) fn tell_bot(&mut self, it: BotRef, what: What, cx: &mut Context<Self>) -> bool {
+        let connected = self.host_of(it).is_some_and(|host| self.is_connected(host));
+        let Some(bot) = self.bot_mut(it).filter(|bot| connected && bot.listens()) else {
+            return false;
+        };
+        if bot.waiting.len() + bot.outgoing.len() >= MAX_WAITING {
+            return false;
+        }
+        let input = Input::new(what, bot.last_seq(), now_ms());
+        bot.outgoing.push(Outgoing {
+            input: input.clone(),
+            state: Sending::UnderWay,
+        });
+        self.put(it, input, cx);
+        cx.notify();
+        true
+    }
+
+    /// Tries again what could not be said, or lets go of it.
+    pub(crate) fn unsent(&mut self, it: BotRef, id: &str, again: bool, cx: &mut Context<Self>) {
+        let Some(bot) = self.bot_mut(it) else {
+            return;
+        };
+        let failed = |out: &Outgoing| out.input.id == id && matches!(out.state, Sending::Failed(_));
+        let Some(ix) = bot.outgoing.iter().position(failed) else {
+            return;
+        };
+        if again {
+            bot.outgoing[ix].state = Sending::UnderWay;
+            let input = bot.outgoing[ix].input.clone();
+            self.put(it, input, cx);
+        } else {
+            bot.outgoing.remove(ix);
+        }
+        cx.notify();
+    }
+
+    /// Writes `input` into the inbox of the bot. That is one file under a name of
+    /// its own, so to do it again after an answer that did not come back is to
+    /// have done it once.
+    fn put(&mut self, it: BotRef, input: Input, cx: &mut Context<Self>) {
+        let Some(Place { host, dir, id }) = self.refs.get(it.0 as usize).cloned() else {
+            return;
+        };
+        let machine = self.machines.get(&host);
+        let machine = machine.filter(|m| m.dir.as_ref() == Some(&dir));
+        let Some(link) = machine.and_then(|m| m.link.upgrade()) else {
+            self.arrived(
+                it,
+                &input.id,
+                Err(t(L10nKey::BotOutOfTouch).to_string()),
+                cx,
+            );
+            return;
+        };
+        let name = input.id.clone();
+        HostOps::run(
+            link,
+            cx,
+            move |host| {
+                let inbox = host.join(&host.join(&dir, id.as_str()), INBOX_DIR);
+                host.write_file(&host.join(&inbox, &input.file_name()), &input.to_file()?)?;
+                Ok(())
+            },
+            move |this: &mut BotBoard, put: io::Result<()>, cx| {
+                this.arrived(it, &name, put.map_err(|e| e.to_string()), cx);
+            },
+        );
+    }
+
+    fn arrived(&mut self, it: BotRef, id: &str, put: Result<(), String>, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let outgoing = self.bot_mut(it).map(|bot| &mut bot.outgoing);
+        // It may have been read back before this.
+        let Some(out) = outgoing.and_then(|all| all.iter_mut().find(|out| out.input.id == id))
+        else {
+            return;
+        };
+        out.state = match put {
+            Ok(()) => Sending::There(now),
+            Err(why) => Sending::Failed(why),
+        };
+        cx.notify();
     }
 }
 
@@ -738,17 +1020,18 @@ fn keep_read_of(host: &dyn Host, dir: &Path, seq: u64) -> io::Result<()> {
 /// Has the user told of what `now` asks and `before` did not, in one go however
 /// much it is: a bot that has been away can come back with a dozen questions.
 fn asked_since(before: Option<&ShownBot>, now: &ShownBot) -> Option<Alert> {
+    // One that was answered and is another by now is asked anew.
     let was_open = |id: u64| {
-        before
-            .into_iter()
-            .flat_map(ShownBot::messages)
-            .any(|m| m.id == id && m.is_open())
+        before.is_some_and(|before| {
+            let mut messages = before.messages().iter();
+            messages.any(|m| m.id == id && before.wants(m))
+        })
     };
     let new: Vec<&Message> = now
         .messages()
         .iter()
         // One that was read already was read on another computer.
-        .filter(|m| m.is_open() && m.seq > now.read && !was_open(m.id))
+        .filter(|m| now.wants(m) && m.seq > now.read && !was_open(m.id))
         .collect();
     let last = new.last()?;
     let mut body = last.text.clone();
@@ -784,6 +1067,7 @@ async fn follow(this: WeakEntity<BotBoard>, host: SharedHost, cx: &mut AsyncApp)
         let Ok(known) = this.update(cx, |board, _| board.known(id)) else {
             return;
         };
+        let since = cx.background_executor().now();
         let read = {
             let (host, dir) = (host.clone(), dir.clone());
             off_thread(move || read_all(&*host, &dir, &known)).await
@@ -794,7 +1078,7 @@ async fn follow(this: WeakEntity<BotBoard>, host: SharedHost, cx: &mut AsyncApp)
                 wanted.extend(disk.iter().map(|bot| host.join(&dir, bot.id.as_str())));
                 let took = this.update(cx, |board, cx| {
                     let now = cx.background_executor().now();
-                    board.take(id, disk, now_ms(), now, cx)
+                    board.take(id, disk, since, now_ms(), now, cx)
                 });
                 let Ok(alerts) = took else { return };
                 // Not from within the board, which a window is drawn by.
@@ -942,8 +1226,11 @@ pub(crate) mod tests {
             kind,
             key: Some(key.to_string()),
             text: text.to_string(),
+            facts: Vec::new(),
+            advice: None,
             options: Vec::new(),
             because: None,
+            reference: None,
         };
         store
             .say(&id.parse().expect("an id"), said, now_ms())
@@ -978,14 +1265,17 @@ pub(crate) mod tests {
             key: None,
             kind,
             text: text.to_string(),
+            facts: Vec::new(),
+            advice: None,
             options: Vec::new(),
             because: None,
+            reference: None,
             done_at_ms: None,
             outcome: None,
         }
     }
 
-    fn shown(messages: Vec<Message>) -> ShownBot {
+    pub(crate) fn shown(messages: Vec<Message>) -> ShownBot {
         ShownBot {
             it: BotRef(0),
             id: "invoice".parse().expect("an id"),
@@ -996,9 +1286,17 @@ pub(crate) mod tests {
                 next: Some("Apple on the 30th".into()),
                 stale_after_secs: None,
                 seen_at_ms: NOW,
+                listens: true,
+                paused: None,
+                rules: Vec::new(),
             }),
-            messages: Some(Arc::new(messages)),
+            messages: Some(Arc::new(Messages {
+                messages,
+                ..Messages::default()
+            })),
             stamp: None,
+            waiting: Arc::default(),
+            outgoing: Vec::new(),
             read: 0,
             read_kept: true,
             unreadable: None,
@@ -1033,7 +1331,7 @@ pub(crate) mod tests {
 
         let end = |bot: &mut ShownBot, ix: usize| {
             let messages = Arc::make_mut(bot.messages.as_mut().expect("there"));
-            messages[ix].done_at_ms = Some(NOW);
+            messages.messages[ix].done_at_ms = Some(NOW);
         };
         end(&mut bot, 0);
         let line = bot.line(NOW);
@@ -1052,6 +1350,210 @@ pub(crate) mod tests {
         bot.bot.as_mut().expect("there").next = None;
         let line = bot.line(NOW).text;
         assert!(line.contains(&clock_time(NOW)), "{line}");
+    }
+
+    fn answer_to(message: &Message) -> Input {
+        let what = What::Answer {
+            key: message.key.clone().expect("a key"),
+            seq: message.seq,
+            asked: message.text.clone(),
+            reference: None,
+            option: Some("Yes".into()),
+            text: None,
+        };
+        Input::new(what, message.seq, NOW)
+    }
+
+    #[test]
+    fn a_question_that_was_answered_waits_for_the_user_no_more() {
+        crate::ui::i18n::set_locale("en");
+        let ask = |seq| Message {
+            key: Some("k".into()),
+            ..message(seq, MessageKind::Ask, "Stopped?")
+        };
+        let mut bot = shown(vec![ask(5)]);
+        bot.read = 5;
+        assert_eq!(bot.open(), 1);
+        let answer = answer_to(&ask(5));
+        let outgoing = |state| Outgoing {
+            input: answer.clone(),
+            state,
+        };
+        bot.outgoing = vec![outgoing(Sending::Failed("the disk is full".into()))];
+        assert_eq!(bot.open(), 1, "it was never told");
+        bot.outgoing = vec![outgoing(Sending::UnderWay)];
+        assert_eq!(bot.open(), 0);
+        assert_eq!(bot.line(NOW).text, "Apple on the 30th");
+        bot.outgoing.clear();
+        bot.waiting = Arc::new(vec![answer.clone()]);
+        assert_eq!(bot.open(), 0);
+        bot.waiting = Arc::default();
+        let file = Arc::make_mut(bot.messages.as_mut().expect("there"));
+        file.taken.push(answer);
+        assert_eq!(bot.open(), 0);
+
+        // Asked anew, in other words.
+        let before = bot.clone();
+        let again = Message { id: 5, ..ask(6) };
+        let file = Arc::make_mut(bot.messages.as_mut().expect("there"));
+        file.messages = vec![again.clone()];
+        assert_eq!(bot.open(), 1);
+        let alert = asked_since(Some(&before), &bot).map(|alert| alert.body);
+        assert_eq!(alert.as_deref(), Some("Stopped?"));
+
+        // Not so if the user still had it before them.
+        let before = bot.clone();
+        let file = Arc::make_mut(bot.messages.as_mut().expect("there"));
+        file.messages = vec![Message { seq: 7, ..again }];
+        assert_eq!(asked_since(Some(&before), &bot), None);
+    }
+
+    #[test]
+    fn a_bot_that_is_paused_says_so() {
+        crate::ui::i18n::set_locale("en");
+        let mut bot = shown(vec![message(1, MessageKind::Tell, "One is in")]);
+        bot.bot.as_mut().expect("there").paused = Some(true);
+        assert_eq!(bot.line(NOW).text, "Paused · Apple on the 30th");
+        bot.bot.as_mut().expect("there").paused = Some(false);
+        assert_eq!(bot.line(NOW).text, "One is in");
+    }
+
+    /// It is always somewhere: on its way, in the inbox or with what was taken.
+    #[gpui::test]
+    fn what_was_sent_does_not_go_missing_in_between(cx: &mut TestAppContext) {
+        let host = HostId::from_connection_key("ssh-direct:me@box:22");
+        let board = cx.new(|_| BotBoard::default());
+        let mut disk = board.update(cx, |board, _| overdue(host, board));
+        let input = Input::new(What::Pause, 0, NOW);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut take = |since, waiting: Vec<Input>, taken: Vec<Input>, all_waiting| {
+            let mut disk = disk(0);
+            let files = disk[0].files.as_mut().expect("read");
+            files.all_waiting = all_waiting;
+            files.waiting = Arc::new(waiting);
+            files.messages = Arc::new(Messages {
+                taken,
+                ..Messages::default()
+            });
+            board.update(cx, |board, cx| {
+                board.take(host, disk, since, NOW, since, cx);
+                let bot = &mut board.machines.get_mut(&host).expect("there").bots[0];
+                if bot.outgoing.is_empty() && since == at(0) {
+                    bot.outgoing.push(Outgoing {
+                        input: input.clone(),
+                        state: Sending::There(at(2)),
+                    });
+                }
+                bot.conversation()
+                    .into_iter()
+                    .filter_map(|(_, way)| way)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(take(at(0), vec![], vec![], true), [Way::Waits]);
+        let before_it_was_there = take(at(1), vec![], vec![], true);
+        assert_eq!(before_it_was_there, [Way::Waits]);
+        let not_seen = take(at(3), vec![], vec![], false);
+        assert_eq!(not_seen, [Way::Waits], "there is more than was read");
+        assert_eq!(take(at(3), vec![input.clone()], vec![], true), [Way::Waits]);
+        assert_eq!(take(at(4), vec![], vec![input.clone()], true), [Way::Taken]);
+        assert_eq!(take(at(5), vec![], vec![], true), [], "too old to be kept");
+    }
+
+    #[test]
+    fn an_inbox_is_read_but_for_what_was_taken_from_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = Store::new(dir.path());
+        let host = LocalHost::shared();
+        let bots = dir.path().join(BOTS_DIR);
+        let id: BotId = "one".parse().expect("an id");
+        store.listen(&id, now_ms()).expect("noted");
+        let inbox = store.dir_of(&id).join(INBOX_DIR);
+        let put = |input: &Input| {
+            std::fs::write(
+                inbox.join(input.file_name()),
+                input.to_file().expect("bytes"),
+            )
+            .expect("written");
+        };
+        let inputs = [What::Pause, What::Resume].map(|what| Input::new(what, 0, now_ms()));
+        inputs.iter().for_each(put);
+        std::fs::write(inbox.join("1-a.json"), r#"{"version":9,"kind":"sing"}"#).expect("written");
+        store
+            .take(&id, std::slice::from_ref(&inputs[0].id), now_ms())
+            .expect("taken");
+        // An app that was not told that it has arrived writes it again.
+        put(&inputs[0]);
+        let read = read_all(&*host, &bots, &HashMap::new()).expect("read");
+        let files = read[0]
+            .files
+            .as_ref()
+            .expect("one that is newer is left out");
+        assert_eq!(*files.waiting, [inputs[1].clone()]);
+        assert_eq!(files.messages.taken.len(), 1);
+    }
+
+    #[test]
+    fn what_was_just_said_is_found_among_a_lot_that_cannot_be_read() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let damaged = |name: &str| {
+            for ix in 0..2 * MAX_WAITING {
+                let path = dir.path().join(format!("{name}-{ix}.json"));
+                std::fs::write(path, "{").expect("written");
+            }
+        };
+        let read = |known: Option<&Known>| {
+            read_inbox(&*LocalHost::shared(), dir.path(), known).expect("read")
+        };
+        let input = Input::new(What::Pause, 0, now_ms());
+        let path = dir.path().join(input.file_name());
+        std::fs::write(path, input.to_file().expect("bytes")).expect("written");
+        assert_eq!(read(None), (vec![input.clone()], true));
+        damaged("1");
+        assert_eq!(read(None), (vec![input.clone()], true));
+        damaged("z");
+        assert_eq!(
+            read(None),
+            (Vec::new(), false),
+            "for all we know, it may be there"
+        );
+        let known = Known {
+            stamp: (0, None),
+            messages: Arc::default(),
+            waiting: Arc::new(vec![input.clone()]),
+        };
+        assert_eq!(read(Some(&known)), (vec![input], false));
+    }
+
+    /// Another directory has other bots, though they may be called the same: what
+    /// is written to one is not for the other.
+    #[gpui::test]
+    fn a_bot_in_another_directory_is_another_bot(cx: &mut TestAppContext) {
+        let host = HostId::from_connection_key("ssh-direct:me@box:22");
+        let board = cx.new(|_| BotBoard::default());
+        let mut disk = board.update(cx, |board, _| overdue(host, board));
+        let mut take = |dir: &str| {
+            let disk = disk(0);
+            let at = Instant::now();
+            board.update(cx, |board, cx| {
+                board
+                    .machines
+                    .get_mut(&host)
+                    .expect("there")
+                    .found(dir.into());
+                board.take(host, disk, at, NOW, at, cx);
+                board.bots(host)[0].it
+            })
+        };
+        let first = take("/bots");
+        assert_eq!(take("/bots"), first);
+        let other = take("/other");
+        assert_ne!(other, first);
+        board.read_with(cx, |board, _| {
+            assert!(board.bot(other).is_some());
+            assert!(board.bot(first).is_none());
+        });
     }
 
     #[test]
@@ -1118,7 +1620,12 @@ pub(crate) mod tests {
             .map(|bot| {
                 let files = bot.files.expect("read");
                 assert_eq!(files.read.seq, 0);
-                (bot.id, (files.stamp.expect("there"), files.messages))
+                let known = Known {
+                    stamp: files.stamp.expect("there"),
+                    messages: files.messages,
+                    waiting: files.waiting,
+                };
+                (bot.id, known)
             })
             .collect();
 
@@ -1128,7 +1635,7 @@ pub(crate) mod tests {
         let why = again[0].files.as_ref().map(|_| ()).unwrap_err();
         assert!(why.contains(BOT_FILE), "{why}");
         let two = again[1].files.as_ref().expect("read");
-        assert_eq!(two.messages.len(), 2);
+        assert_eq!(two.messages.messages.len(), 2);
 
         let id: BotId = "one".parse().expect("an id");
         std::fs::remove_file(bots.join("one").join(BOT_FILE)).expect("removed");
@@ -1137,7 +1644,7 @@ pub(crate) mod tests {
             .expect("written");
         let last = read_all(&*host, &bots, &known).expect("read");
         let one = last[0].files.as_ref().expect("read");
-        assert!(Arc::ptr_eq(&one.messages, &known[&id].1));
+        assert!(Arc::ptr_eq(&one.messages, &known[&id].messages));
     }
 
     /// A machine with a bot that is overdue once it was not heard of for longer
@@ -1157,6 +1664,8 @@ pub(crate) mod tests {
                     bot,
                     messages: Arc::default(),
                     stamp: None,
+                    waiting: Arc::default(),
+                    all_waiting: true,
                     read: Read::default(),
                 }),
             }]
@@ -1174,7 +1683,7 @@ pub(crate) mod tests {
             let disk = disk(secs_ago);
             let at = start + Duration::from_secs(secs);
             board.update(cx, |board, cx| {
-                let told = board.take(host, disk, NOW, at, cx).len();
+                let told = board.take(host, disk, at, NOW, at, cx).len();
                 (told, board.bots(host)[0].lost)
             })
         };
@@ -1200,7 +1709,7 @@ pub(crate) mod tests {
         for secs in [0, 60, 120] {
             let at = Instant::now() + Duration::from_secs(secs);
             let disk = disk(90);
-            let told = board.update(cx, |board, cx| board.take(host, disk, NOW, at, cx));
+            let told = board.update(cx, |board, cx| board.take(host, disk, at, NOW, at, cx));
             assert_eq!(told, []);
         }
     }
@@ -1263,7 +1772,7 @@ pub(crate) mod tests {
         let board = cx.new(|_| BotBoard::default());
         board.update(cx, |board, cx| {
             let disk = overdue(far, board)(0);
-            board.take(far, disk, NOW, Instant::now(), cx);
+            board.take(far, disk, Instant::now(), NOW, Instant::now(), cx);
             assert!(board.is_connected(far));
             // The registry has only the local machine.
             board.follow_connected(cx);

@@ -205,6 +205,37 @@ pub enum BotCmd {
     #[command(about = "Say that the bot is alive, and what it does next")]
     State(BotStateArgs),
 
+    #[command(
+        about = "What the user has said to the bot, until it is acknowledged",
+        long_about = "What the user has said to the bot, and which buttons they pressed. \
+                      Each comes again with every call until `ack`, so note it down before \
+                      that. The user can say something to a bot once it has called this."
+    )]
+    Inbox {
+        #[arg(value_name = "BOT")]
+        bot: BotId,
+
+        #[arg(
+            long,
+            help = "Go on, and print each as it comes: a line of JSON for each, with or \
+                    without --json"
+        )]
+        follow: bool,
+    },
+
+    #[command(about = "Acknowledge what `inbox` gave: it does not come again")]
+    Ack {
+        #[arg(value_name = "BOT")]
+        bot: BotId,
+
+        #[arg(
+            value_name = "ID",
+            required = true,
+            help = "Its id, as `inbox` gave it"
+        )]
+        ids: Vec<String>,
+    },
+
     #[command(about = "Every bot on this machine")]
     Ls,
 
@@ -261,9 +292,25 @@ pub struct BotReportArgs {
         long = "option",
         value_name = "TEXT",
         allow_hyphen_values = true,
-        help = "An answer to suggest, with --kind ask. Repeat for more"
+        help = "An answer to suggest, with --kind ask: a button for the user. Repeat for more"
     )]
     pub options: Vec<String>,
+
+    #[arg(
+        long = "fact",
+        value_name = "LABEL=VALUE",
+        allow_hyphen_values = true,
+        help = "What is so, as a line of its own under the text. Repeat for more"
+    )]
+    pub facts: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        help = "What the bot makes of it, shown apart from the facts"
+    )]
+    pub advice: Option<String>,
 
     #[arg(
         long,
@@ -274,10 +321,22 @@ pub struct BotReportArgs {
     pub because: Option<String>,
 
     #[arg(
+        long = "ref",
+        value_name = "REF",
+        allow_hyphen_values = true,
+        help = "What this is about, by a name for the state it is in, such as a hash. The \
+                answer brings it back, and tells what the user had before them"
+    )]
+    pub reference: Option<String>,
+
+    #[arg(
         long,
-        conflicts_with_all = ["text", "kind", "key", "options", "because"],
+        conflicts_with_all = [
+            "text", "kind", "key", "options", "facts", "advice", "because", "reference"
+        ],
         help = "Read it from stdin instead, as one JSON object: text, kind, key, options, \
-                because. Other users of the machine can see a command line, but not this"
+                facts, advice, because, ref. Other users of the machine can see a command \
+                line, but not this"
     )]
     pub stdin_json: bool,
 }
@@ -350,8 +409,17 @@ pub struct BotStateArgs {
 
     #[arg(
         long,
-        conflicts_with_all = ["next", "name", "url", "stale_after"],
-        help = "Read them from stdin instead, as one JSON object: next, name, url, stale_after"
+        value_name = "BOOL",
+        help = "Whether it holds back for now. The user can pause a bot once it has said this, \
+                with either"
+    )]
+    pub paused: Option<bool>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["next", "name", "url", "stale_after", "paused"],
+        help = "Read them from stdin instead, as one JSON object: next, name, url, stale_after, \
+                paused, and rules, for which there is no option"
     )]
     pub stdin_json: bool,
 }
