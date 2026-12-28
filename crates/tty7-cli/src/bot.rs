@@ -302,7 +302,8 @@ fn follow(store: &Store, id: &BotId) -> Result<Outcome> {
 fn nobody_reads() -> bool {
     let mut stdout = libc::pollfd {
         fd: libc::STDOUT_FILENO,
-        events: 0,
+        // macOS says nothing of a closed end unless it is asked for something.
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: one `pollfd`, which outlives the call. It does not wait.
