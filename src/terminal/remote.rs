@@ -3387,6 +3387,25 @@ pub(crate) fn notify_desktop_for_agent_session(
     }
 }
 
+/// Show what a standing bot asks, or what became of it. A click opens its page.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn notify_desktop_for_bot(title: &str, body: &str, bot: crate::ui::bots::BotRef) {
+    let summary = sanitize_notification_text(title, NOTIFY_TITLE_MAX);
+    let body = sanitize_notification_text(body, NOTIFY_BODY_MAX);
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::deliver(summary, body, Some(ClickTarget::Bot(bot)));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if try_clickable_notification(&summary, &body, ClickTarget::Bot(bot)) {
+            return;
+        }
+        deliver_plain_notification(summary, body);
+    }
+}
+
 fn deliver_plain_notification(summary: String, body: String) {
     std::thread::spawn(move || {
         let mut notif = notify_rust::Notification::new();
@@ -3433,14 +3452,14 @@ fn sanitize_notification_text(s: &str, max_chars: usize) -> String {
 }
 
 /// What a click on a notification has to carry back: the pane to reveal, or
-/// the virtual agent session to open.
+/// the virtual agent session or the standing bot to open.
 ///
 /// On macOS it rides in the notification's `identifier`, which is the one
 /// field the center hands back verbatim on activation without a dictionary
 /// round trip. On Windows it is the toast's `launch` attribute, which comes
 /// back as the `invokedArgs` of a COM activation (`core::toast_activator`).
-/// Shapes: `tty7-pane-<pid>-<leaf>-<seq>` and
-/// `tty7-agent-session-<pid>-<uuid>-<seq>`.
+/// Shapes: `tty7-pane-<pid>-<leaf>-<seq>`,
+/// `tty7-agent-session-<pid>-<uuid>-<seq>` and `tty7-bot-<pid>-<index>-<seq>`.
 ///
 /// The pid is what makes a stale identifier fail closed. Notifications outlive
 /// the process that sent them, and the center hands a click on one of those to
@@ -3455,12 +3474,15 @@ fn sanitize_notification_text(s: &str, max_chars: usize) -> String {
 enum ClickTarget {
     Pane(u64),
     AgentSession(crate::core::agent_session::AgentSessionId),
+    Bot(crate::ui::bots::BotRef),
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 const NOTIFICATION_ID_PREFIX: &str = "tty7-pane-";
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 const AGENT_SESSION_NOTIFICATION_ID_PREFIX: &str = "tty7-agent-session-";
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const BOT_NOTIFICATION_ID_PREFIX: &str = "tty7-bot-";
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn notification_identifier_for(target: ClickTarget) -> String {
@@ -3474,6 +3496,9 @@ fn notification_identifier_for(target: ClickTarget) -> String {
         }
         ClickTarget::AgentSession(id) => {
             format!("{AGENT_SESSION_NOTIFICATION_ID_PREFIX}{pid}-{id}-{seq}")
+        }
+        ClickTarget::Bot(bot) => {
+            format!("{BOT_NOTIFICATION_ID_PREFIX}{pid}-{}-{seq}", bot.index())
         }
     }
 }
@@ -3511,6 +3536,16 @@ fn click_target_in_identifier(identifier: &str) -> Option<ClickTarget> {
             .ok()
             .map(ClickTarget::AgentSession);
     }
+    if let Some(rest) = identifier.strip_prefix(BOT_NOTIFICATION_ID_PREFIX) {
+        let (pid, rest) = rest.split_once('-')?;
+        if pid.parse::<u32>().ok()? != std::process::id() {
+            return None;
+        }
+        let (index, seq) = rest.split_once('-')?;
+        seq.parse::<u64>().ok()?;
+        let bot = crate::ui::bots::BotRef::from_index(index.parse().ok()?);
+        return Some(ClickTarget::Bot(bot));
+    }
     None
 }
 
@@ -3518,7 +3553,7 @@ fn click_target_in_identifier(identifier: &str) -> Option<ClickTarget> {
 fn leaf_id_in_identifier(identifier: &str) -> Option<u64> {
     match click_target_in_identifier(identifier)? {
         ClickTarget::Pane(leaf_id) => Some(leaf_id),
-        ClickTarget::AgentSession(_) => None,
+        ClickTarget::AgentSession(_) | ClickTarget::Bot(_) => None,
     }
 }
 
@@ -3528,7 +3563,7 @@ fn agent_session_id_in_identifier(
 ) -> Option<crate::core::agent_session::AgentSessionId> {
     match click_target_in_identifier(identifier)? {
         ClickTarget::AgentSession(id) => Some(id),
-        ClickTarget::Pane(_) => None,
+        ClickTarget::Pane(_) | ClickTarget::Bot(_) => None,
     }
 }
 
@@ -3538,6 +3573,7 @@ fn notification_click_action(identifier: &str) -> Option<crate::ui::tray::TrayAc
     match click_target_in_identifier(identifier)? {
         ClickTarget::Pane(leaf_id) => Some(TrayAction::RevealPane { leaf_id }),
         ClickTarget::AgentSession(id) => Some(TrayAction::OpenAgentSession { id }),
+        ClickTarget::Bot(bot) => Some(TrayAction::OpenBot { bot }),
     }
 }
 
@@ -3827,6 +3863,7 @@ fn toast_click_action(launch: &str) -> crate::ui::tray::TrayAction {
     match click_target_in_identifier(launch) {
         Some(ClickTarget::Pane(leaf_id)) => TrayAction::RevealPane { leaf_id },
         Some(ClickTarget::AgentSession(id)) => TrayAction::OpenAgentSession { id },
+        Some(ClickTarget::Bot(bot)) => TrayAction::OpenBot { bot },
         None => TrayAction::ShowWindow,
     }
 }
@@ -3934,6 +3971,25 @@ mod notification_tests {
         let stale = format!("{AGENT_SESSION_NOTIFICATION_ID_PREFIX}{other_pid}-{id}-0");
         assert_eq!(agent_session_id_in_identifier(&stale), None);
         assert_eq!(notification_click_action(&stale), None);
+    }
+
+    #[test]
+    fn the_notification_of_a_bot_carries_its_click() {
+        let bot = crate::ui::bots::BotRef::from_index(7);
+        let identifier = notification_identifier_for(ClickTarget::Bot(bot));
+        assert_eq!(
+            click_target_in_identifier(&identifier),
+            Some(ClickTarget::Bot(bot))
+        );
+        assert_eq!(
+            notification_click_action(&identifier),
+            Some(crate::ui::tray::TrayAction::OpenBot { bot })
+        );
+        assert_eq!(leaf_id_in_identifier(&identifier), None);
+        assert_eq!(agent_session_id_in_identifier(&identifier), None);
+        // Of a process before this one, in which the 7th was another bot.
+        let before = format!("{BOT_NOTIFICATION_ID_PREFIX}{}-7-1", std::process::id() + 1);
+        assert_eq!(click_target_in_identifier(&before), None);
     }
 
     #[test]

@@ -2721,6 +2721,25 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AgentSessionInputInactive => {
             "Input is only available while the session is active."
         }
+        L10nKey::BotsHeading => "Bots",
+        L10nKey::BotUnreadable => "Its files cannot be read",
+        L10nKey::BotLost => "Lost, last heard of {time}",
+        L10nKey::BotHeard => "Last heard of {time}",
+        L10nKey::BotAsks => "Asks: {text}",
+        L10nKey::BotOnline => "Online",
+        L10nKey::BotOutOfTouch => "Not connected to its machine, so this may be out of date",
+        L10nKey::BotOpenUrl => "Open its page",
+        L10nKey::BotUrlElsewhere => "Its page opens only on its own machine: {url}",
+        L10nKey::BotNothingYet => "It has not said anything yet",
+        L10nKey::BotGone => "This bot is no longer there",
+        L10nKey::BotBecause => "Why",
+        L10nKey::BotDone => "Done",
+        L10nKey::BotAsksLabel => "Asks you",
+        L10nKey::BotProblemLabel => "Problem",
+        L10nKey::BotSuggests => "Suggested answers: {options}",
+        L10nKey::BotAndMore => "and {count} more",
+        L10nKey::BotDay => "{month_name} {day}",
+        L10nKey::BotDayOfYear => "{month_name} {day}, {year}",
         L10nKey::CmdCopyRaw => "Copy Raw",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "clipboard copy wrap unwrap join lines claude raw"

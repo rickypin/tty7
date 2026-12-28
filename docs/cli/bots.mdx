@@ -34,6 +34,21 @@ is there to read when tty7 is.
 This page says what a bot can rely on. Every option is in the help of each
 command, `tty7 bot report --help` for one.
 
+## What you see
+
+Every window whose workspace is on that machine lists the bot
+[in its sidebar](/window/sidebar#standing-bots), on your laptop as well if the
+bot runs on a server you are connected to. A click opens a page with all that it
+said.
+
+A desktop notification comes for a new question or problem, and when a bot is
+lost. What a bot just tells you waits in the sidebar. The notifications go by
+[`notify_on_command_finish`](/reference/configuration): as it is set at first, none
+comes while you have the page of that bot in front of you.
+
+You cannot answer on that page yet. Answer the bot wherever it listens, and have it
+call `tty7 bot done`.
+
 ## Saying something
 
 `--kind` is what the bot wants of you by it:
@@ -84,7 +99,8 @@ sleeps.
 
 `--next` is one line on what it does next and when, in its own words. `--name`
 is what you call it, and `--url` a page of its own to open in a browser. Each of
-them stays until it is given anew, and `""` takes it away.
+them stays until it is given anew, and `""` takes it away. An address on
+`localhost` can be opened only from a tty7 on the same machine.
 
 ## From a program
 

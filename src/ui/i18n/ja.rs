@@ -2803,6 +2803,27 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AgentSessionInputOffline => "オフラインの間は入力できません。",
         L10nKey::AgentSessionInputInactive => "入力できるのはアクティブなセッションのみです。",
+        L10nKey::BotsHeading => "常駐",
+        L10nKey::BotUnreadable => "ファイルを読み取れません",
+        L10nKey::BotLost => "応答なし、最後の連絡は {time}",
+        L10nKey::BotHeard => "最後の連絡は {time}",
+        L10nKey::BotAsks => "質問: {text}",
+        L10nKey::BotOnline => "稼働中",
+        L10nKey::BotOutOfTouch => {
+            "このボットのマシンに接続していないため、最新ではない可能性があります"
+        }
+        L10nKey::BotOpenUrl => "ページを開く",
+        L10nKey::BotUrlElsewhere => "ページはそのマシン上でのみ開けます: {url}",
+        L10nKey::BotNothingYet => "まだ何も届いていません",
+        L10nKey::BotGone => "このボットはもうありません",
+        L10nKey::BotBecause => "理由",
+        L10nKey::BotDone => "完了",
+        L10nKey::BotAsksLabel => "質問",
+        L10nKey::BotProblemLabel => "問題",
+        L10nKey::BotSuggests => "回答の候補: {options}",
+        L10nKey::BotAndMore => "ほか {count} 件",
+        L10nKey::BotDay => "{month}月{day}日",
+        L10nKey::BotDayOfYear => "{year}年{month}月{day}日",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

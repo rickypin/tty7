@@ -2,7 +2,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, Axis, Bounds, Context, Div, ExternalPaths,
     FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString,
     Stateful, Window, canvas, deferred, div, ease_out_quint, linear_color_stop, linear_gradient,
-    prelude::*, px,
+    prelude::*, px, rems,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent};
@@ -28,6 +28,7 @@ use crate::core::session::WorkspaceStore;
 use crate::terminal::git_status::GitStatusCache;
 use crate::ui::agent_session_data::AgentSessionLogAvailability;
 use crate::ui::app::{MainSelection, TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
+use crate::ui::bots::{BotLine, ShownBot};
 use crate::ui::hints::tab_badge_label;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 use crate::ui::own_window;
@@ -760,7 +761,7 @@ impl Tty7App {
     pub(crate) fn sidebar_open(&self, cx: &gpui::App) -> bool {
         let has_virtual = !WorkspaceStore::agent_sessions(cx, self.workspace).is_empty();
         cx.global::<Config>().tab_bar_position == crate::core::config::TabBarPosition::Left
-            && (!self.tabs.is_empty() || has_virtual)
+            && (!self.tabs.is_empty() || has_virtual || self.has_bots_here(cx))
             && !self.sidebar_collapsed
     }
 
@@ -799,6 +800,8 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let active = self.active;
+        // Its own row is the one that is selected then.
+        let on_bot_page = self.on_bot_page();
         let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
         let show_badges = self.mod_hint_badges;
         let width = self.sidebar_px(window, cx);
@@ -825,7 +828,8 @@ impl Tty7App {
         self.sidebar_group_slots.borrow_mut().clear();
         // Every group drops itself when its rows filter out, so a query that
         // matches nothing left the sidebar showing only its own search box.
-        let mut any_rows = false;
+        let bots = self.bot_group(&query, cx);
+        let mut any_rows = bots.is_some();
 
         let mut list = v_flex()
             .id("tab-sidebar-list")
@@ -841,7 +845,8 @@ impl Tty7App {
             .overflow_y_scroll()
             .px_3()
             .pb(px(20.))
-            .gap(px(GROUP_GAP));
+            .gap(px(GROUP_GAP))
+            .children(bots);
 
         let keys: Rc<Vec<Option<GroupKey>>> = Rc::new(self.sidebar_group_keys(cx));
         let groups = &self.sidebar_groups;
@@ -1265,7 +1270,7 @@ impl Tty7App {
                 let tab = &self.tabs[i];
                 let tab_tree_id = tab.tree_id.get();
                 reveal_drawn |= reveal == Some(tab_tree_id);
-                let is_active = i == active;
+                let is_active = i == active && !on_bot_page;
                 let virtual_badge = tab_virtual_badges.get(&i).copied().unwrap_or_default();
                 let virtual_waiting_target = tab_virtual_waiting_targets.get(&i).copied();
                 let has_virtual_children = tab_virtual_children
@@ -3601,6 +3606,146 @@ impl Tty7App {
                     .when(!hollow, |d| d.bg(fill))
                     .when(hollow, |d| d.border_1().border_color(fill)),
             )
+            .into_any_element()
+    }
+
+    /// The standing bots of the workspace's machine, above all else: they are
+    /// few, and one that has a question is not to be scrolled for. `None` with
+    /// nothing to show.
+    fn bot_group(&self, query: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let now_ms = crate::ui::bots::now_ms();
+        let rows: Vec<AnyElement> = self
+            .bots_here(cx)
+            .iter()
+            .filter_map(|bot| {
+                let line = bot.line(now_ms);
+                bot.matches(query, &line.text)
+                    .then(|| self.bot_row(bot, line, cx))
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let group = v_flex()
+            .id("sidebar-bots")
+            .debug_selector(|| "sidebar-bots".into())
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(ROW_GAP))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_2()
+                    .h(px(HEADER_HEIGHT))
+                    .text_size(rems(META_REM))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(L10nKey::BotsHeading)),
+            )
+            .children(rows);
+        Some(group.into_any_element())
+    }
+
+    fn bot_row(&self, bot: &ShownBot, line: BotLine, cx: &mut Context<Self>) -> AnyElement {
+        let it = bot.it;
+        let sf = cx.global::<crate::ui::presets::Surfaces>().rail;
+        let is_selected = self.main_selection == MainSelection::Bot(it);
+        let muted = cx.theme().muted_foreground;
+        let name = bot.name().to_string();
+        let selector = format!("sidebar-bot-{}", bot.id);
+        let mark = match line.open {
+            0 => line.unread.then(|| {
+                div()
+                    .size(px(ROW_STATUS_DOT))
+                    .rounded_full()
+                    .bg(cx.theme().info)
+                    .into_any_element()
+            }),
+            open => Some(
+                div()
+                    .h(px(15.))
+                    .min_w(px(15.))
+                    .px(px(4.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(line.tone.ink(muted, cx).opacity(0.18))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(line.tone.ink(muted, cx))
+                    .child(match open {
+                        ..=9 => open.to_string(),
+                        _ => "9+".to_string(),
+                    })
+                    .into_any_element(),
+            ),
+        };
+        h_flex()
+            .id(SharedString::from(format!("sidebar-bot-{}", it.index())))
+            .debug_selector(move || selector.clone())
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(format!("{name} — {}", line.text)))
+            .aria_selected(is_selected)
+            .cursor_pointer()
+            .w_full()
+            .h(px(ROW_HEIGHT_TWO_LINE))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(row_metrics::GAP))
+            .px(px(row_metrics::ROW_PAD))
+            .rounded(crate::ui::rounding::ROW_RADIUS)
+            .when(is_selected, |s| {
+                s.bg(gpui::rgb(sf.selected))
+                    .text_color(gpui::rgb(sf.text_selected))
+            })
+            .when(!is_selected, |s| {
+                s.text_color(gpui::rgb(sf.text_resting))
+                    .hover(|s| s.bg(gpui::rgb(sf.hover)))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.select_bot(it, window, cx);
+            }))
+            .child(crate::ui::bot_page::bot_avatar(
+                &name,
+                row_metrics::AVATAR,
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_sm()
+                            .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(rems(META_REM))
+                            .text_color(line.tone.ink(muted, cx))
+                            .font_features(tabular())
+                            .child(line.text),
+                    ),
+            )
+            .children(mark.map(|mark| {
+                div()
+                    .flex_shrink_0()
+                    .min_w(px(row_metrics::STATUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mark)
+            }))
             .into_any_element()
     }
 

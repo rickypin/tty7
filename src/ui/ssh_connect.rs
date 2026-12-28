@@ -118,6 +118,7 @@ impl Tty7App {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.leave_bot_page(window, cx);
         let Some(view) = self.focused_pane_view(window, cx) else {
             return;
         };

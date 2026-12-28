@@ -1584,7 +1584,7 @@ fn header_line(
         )
 }
 
-fn action_button(
+pub(crate) fn action_button(
     id: &'static str,
     label: String,
     enabled: bool,

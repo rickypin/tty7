@@ -31,6 +31,13 @@ impl HostRegistry {
         }
     }
 
+    /// Every host there is a connection to. Unlike [`Self::ids`] it can be asked
+    /// for by who watches the registry: that one counts as a change to it.
+    pub fn connected(cx: &App) -> Vec<SharedHost> {
+        cx.try_global::<HostRegistry>()
+            .map_or_else(Vec::new, |reg| reg.hosts.values().cloned().collect())
+    }
+
     /// Whether `host` is the connection to its machine now, and not one before
     /// it, which had the same id.
     pub fn is_current(cx: &App, host: &SharedHost) -> bool {
