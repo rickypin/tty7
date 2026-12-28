@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tty7_core::core::bots::{
-    Bot, BotId, Filed, MAX_FILE_BYTES, Message, MessageKind, Said, StateChange, Store,
+    Bot, BotId, Filed, MAX_FILE_BYTES, Message, MessageKind, Said, StateChange, Store, is_refusal,
+    refused,
 };
 use tty7_core::core::config;
 
@@ -22,13 +23,12 @@ use crate::output::{status_age, table};
 pub fn bot(cmd: BotCmd) -> Result<Outcome> {
     let dir = config::config_dir_path().context("there is no config directory to keep it in")?;
     let store = Store::new(&dir);
-    let now_ms = now_ms();
     let done = match cmd {
-        BotCmd::Report(args) => say(&store, args, now_ms),
-        BotCmd::Done(args) => done(&store, args, now_ms),
-        BotCmd::State(args) => state(&store, args, now_ms),
-        BotCmd::Ls => ls(&store, now_ms),
-        BotCmd::Show { bot } => show(&store, &bot, now_ms),
+        BotCmd::Report(args) => say(&store, args),
+        BotCmd::Done(args) => done(&store, args),
+        BotCmd::State(args) => state(&store, args),
+        BotCmd::Ls => ls(&store, now_ms()),
+        BotCmd::Show { bot } => show(&store, &bot, now_ms()),
         BotCmd::Rm { bot } => rm(&store, &bot),
     };
     match done {
@@ -40,16 +40,11 @@ pub fn bot(cmd: BotCmd) -> Result<Outcome> {
 }
 
 fn wrong_call(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<io::Error>().is_some_and(|e| {
-        matches!(
-            e.kind(),
-            io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-        )
-    })
+    e.downcast_ref::<io::Error>().is_some_and(is_refusal)
 }
 
 fn wrong(why: impl Into<String>) -> anyhow::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why.into()).into()
+    refused(why).into()
 }
 
 fn now_ms() -> u64 {
@@ -95,13 +90,20 @@ struct StateJson {
 fn from_stdin<T: DeserializeOwned>() -> Result<T> {
     let mut bytes = Vec::new();
     io::stdin()
-        .take(MAX_FILE_BYTES)
+        .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .context("reading stdin")?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(wrong(format!("stdin is over {MAX_FILE_BYTES} bytes")));
+    }
+    // An array would be taken for the values of the fields, in their order here.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(wrong("stdin is not a JSON object"));
+    }
     serde_json::from_slice(&bytes).map_err(|e| wrong(format!("stdin is not what it takes: {e}")))
 }
 
-fn say(store: &Store, args: BotReportArgs, now_ms: u64) -> Result<Outcome> {
+fn say(store: &Store, args: BotReportArgs) -> Result<Outcome> {
     let said = match args.stdin_json {
         true => {
             let said: SaidJson = from_stdin()?;
@@ -126,11 +128,11 @@ fn say(store: &Store, args: BotReportArgs, now_ms: u64) -> Result<Outcome> {
             because: args.because,
         },
     };
-    let (message, filed) = store.say(&args.bot, said, now_ms)?;
+    let (message, filed) = store.say(&args.bot, said, now_ms())?;
     filed_report(&args.bot, &message, filed)
 }
 
-fn done(store: &Store, args: BotDoneArgs, now_ms: u64) -> Result<Outcome> {
+fn done(store: &Store, args: BotDoneArgs) -> Result<Outcome> {
     let (key, outcome) = match args.stdin_json {
         true => {
             let done: DoneJson = from_stdin()?;
@@ -138,7 +140,7 @@ fn done(store: &Store, args: BotDoneArgs, now_ms: u64) -> Result<Outcome> {
         }
         false => (args.key.unwrap_or_default(), args.outcome),
     };
-    let (message, filed) = store.done(&args.bot, &key, outcome, now_ms)?;
+    let (message, filed) = store.done(&args.bot, &key, outcome, now_ms())?;
     filed_report(&args.bot, &message, filed)
 }
 
@@ -151,7 +153,7 @@ fn filed_report(bot: &BotId, message: &Message, filed: Filed) -> Result<Outcome>
     )
 }
 
-fn state(store: &Store, args: BotStateArgs, now_ms: u64) -> Result<Outcome> {
+fn state(store: &Store, args: BotStateArgs) -> Result<Outcome> {
     let given = match args.stdin_json {
         true => from_stdin()?,
         false => StateJson {
@@ -167,7 +169,7 @@ fn state(store: &Store, args: BotStateArgs, now_ms: u64) -> Result<Outcome> {
         url: given.url,
         stale_after: given.stale_after.as_deref().map(duration).transpose()?,
     };
-    let bot = store.state(&args.bot, change, now_ms)?;
+    let bot = store.state(&args.bot, change, now_ms())?;
     report("", bot_json(&args.bot, &bot))
 }
 
@@ -289,11 +291,9 @@ fn rm(store: &Store, id: &BotId) -> Result<Outcome> {
 }
 
 fn no_such_bot(id: &BotId) -> anyhow::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("no bot '{id}' on this machine — `tty7 bot ls` lists them"),
-    )
-    .into()
+    wrong(format!(
+        "no bot '{id}' on this machine — `tty7 bot ls` lists them"
+    ))
 }
 
 fn bot_json(id: &BotId, bot: &Bot) -> Value {

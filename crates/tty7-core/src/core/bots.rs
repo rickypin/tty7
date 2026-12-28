@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::core::config::write_atomic_private;
+use crate::core::config::write_atomic_durable;
 use crate::core::newer;
 
 /// The directory of all bots, under the config directory.
@@ -61,7 +61,8 @@ pub const MAX_OPTION_CHARS: usize = 40;
 
 /// How many messages are kept, and how much of them. Beyond either, or once a
 /// message is older than [`KEEP_FOR`], the oldest go. One that is open stays
-/// whatever its age, so there is a limit to how many of those there can be.
+/// whatever its age, so there is a limit to how many of those there can be. That
+/// many long ones are a little more than [`MAX_MESSAGES_BYTES`].
 pub const MAX_MESSAGES: usize = 500;
 pub const MAX_MESSAGES_BYTES: usize = 1024 * 1024;
 pub const MAX_OPEN: usize = 50;
@@ -224,12 +225,24 @@ impl Message {
     }
 }
 
-/// `messages.json`, in the order of their `seq`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `messages.json`, for a reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Messages {
     pub version: u32,
+    /// In the order of their `seq`.
     #[serde(default, deserialize_with = "newer::items")]
     pub messages: Vec<Message>,
+}
+
+/// The same for the one who writes it, and so has to know all of it: what is
+/// left out here is lost with the next message.
+#[derive(Default, Serialize, Deserialize)]
+struct MessagesFile {
+    version: u32,
+    /// The highest [`Message::seq`] there was. The message that had it may be
+    /// gone.
+    last_seq: u64,
+    messages: Vec<Message>,
 }
 
 /// `read.json`
@@ -337,7 +350,11 @@ impl Store {
         let said = said.checked()?;
         let _turn = self.turn()?;
         let bot = self.bot_to_change(id)?;
-        let mut messages = self.messages_to_change(id)?;
+        let MessagesFile {
+            last_seq,
+            mut messages,
+            ..
+        } = self.messages_to_change(id)?;
         let there = said.key.as_deref().and_then(|key| {
             messages
                 .iter()
@@ -356,9 +373,7 @@ impl Store {
         // By the clock, so that a bot that was removed and comes back goes on
         // above what the user has read of it. Never by the clock alone: that one
         // can be set back.
-        let seq = messages
-            .last()
-            .map_or(now_ms, |last| now_ms.max(last.seq + 1));
+        let seq = now_ms.max(last_seq + 1);
         let was = there.map(|i| messages.remove(i));
         let filed = match was {
             Some(_) => Filed::Changed,
@@ -383,8 +398,10 @@ impl Store {
             )));
         }
         messages.push(message.clone());
-        self.keep(id, messages, now_ms)?;
+        // First: the bot says it again after a call that failed, and without a
+        // key that makes two of a message that was filed all the same.
         self.seen(id, bot, now_ms)?;
+        self.keep(id, messages, seq, message.id, now_ms)?;
         Ok((message, filed))
     }
 
@@ -397,22 +414,31 @@ impl Store {
         outcome: Option<String>,
         now_ms: u64,
     ) -> io::Result<(Message, Filed)> {
+        check_key(key)?;
         let outcome = outcome
             .map(|text| block("the outcome", &text, MAX_TEXT_BYTES))
             .transpose()?
             .filter(|text| !text.is_empty());
+        let unknown = || {
+            let why = format!("{id} has no message with the key '{key}'");
+            Err(io::Error::new(io::ErrorKind::NotFound, Refused(why)))
+        };
+        if !self.dir_of(id).try_exists()? {
+            return unknown();
+        }
         let _turn = self.turn()?;
         let bot = self.bot_to_change(id)?;
-        let mut messages = self.messages_to_change(id)?;
+        let MessagesFile {
+            last_seq,
+            mut messages,
+            ..
+        } = self.messages_to_change(id)?;
         let Some(message) = messages
             .iter_mut()
             .rev()
             .find(|m| m.key.as_deref() == Some(key))
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{id} has no message with the key '{key}'"),
-            ));
+            return unknown();
         };
         let news = outcome.is_some() && message.outcome != outcome;
         if message.done_at_ms.is_some() && !news {
@@ -423,8 +449,8 @@ impl Store {
         message.done_at_ms.get_or_insert(now_ms);
         message.outcome = outcome;
         let message = message.clone();
-        self.keep(id, messages, now_ms)?;
         self.seen(id, bot, now_ms)?;
+        self.keep(id, messages, last_seq, message.id, now_ms)?;
         Ok((message, Filed::Changed))
     }
 
@@ -451,9 +477,12 @@ impl Store {
 
     /// Forgets a bot, with all that it said. `false` if there is none.
     pub fn remove(&self, id: &BotId) -> io::Result<bool> {
+        if !self.dir_of(id).try_exists()? {
+            return Ok(false);
+        }
         let _turn = self.turn()?;
         match std::fs::remove_dir_all(self.dir_of(id)) {
-            Ok(()) => Ok(true),
+            Ok(()) => sync_dir(&self.dir).map(|()| true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -482,17 +511,28 @@ impl Store {
         Ok(bot)
     }
 
-    fn messages_to_change(&self, id: &BotId) -> io::Result<Vec<Message>> {
+    fn messages_to_change(&self, id: &BotId) -> io::Result<MessagesFile> {
         let path = self.dir_of(id).join(MESSAGES_FILE);
-        let file = read::<Messages>(&path)?.unwrap_or_default();
+        let Some(file) = read::<Messages>(&path)? else {
+            return Ok(MessagesFile::default());
+        };
         not_newer(&path, file.version)?;
-        Ok(file.messages)
+        Ok(read(&path)?.unwrap_or_default())
     }
 
-    fn keep(&self, id: &BotId, mut messages: Vec<Message>, now_ms: u64) -> io::Result<()> {
-        prune(&mut messages, now_ms)?;
-        let file = Messages {
+    /// `about` is the message that this write is for, by its id.
+    fn keep(
+        &self,
+        id: &BotId,
+        mut messages: Vec<Message>,
+        last_seq: u64,
+        about: u64,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        prune(&mut messages, about, now_ms)?;
+        let file = MessagesFile {
             version: FILE_VERSION,
+            last_seq,
             messages,
         };
         self.write(id, &self.dir_of(id).join(MESSAGES_FILE), &file)
@@ -501,12 +541,10 @@ impl Store {
     fn write(&self, id: &BotId, path: &Path, file: &impl Serialize) -> io::Result<()> {
         let dir = self.dir_of(id);
         private_dir(&dir)?;
-        write_atomic_private(path, &serde_json::to_vec(file)?)?;
+        write_atomic_durable(path, &serde_json::to_vec(file)?)?;
         // The new name of the file is in the directory. Without this one a bot
         // that was told its message is kept could lose it with the power.
-        #[cfg(unix)]
-        File::open(&dir)?.sync_all()?;
-        Ok(())
+        sync_dir(&dir)
     }
 
     /// Waits for the turn to change anything here. It ends as what is returned is
@@ -544,10 +582,16 @@ impl Store {
     }
 }
 
-/// Leaves out what is too old or too much. What is open stays.
-fn prune(messages: &mut Vec<Message>, now_ms: u64) -> io::Result<()> {
+/// Leaves out what is too old or too much. What is open stays, and so does the
+/// message with the id `about`: the caller has just been told that it is kept.
+fn prune(messages: &mut Vec<Message>, about: u64, now_ms: u64) -> io::Result<()> {
     let keep_for = KEEP_FOR.as_millis() as u64;
-    messages.retain(|m| m.is_open() || now_ms.saturating_sub(m.at_ms) <= keep_for);
+    let stays = |m: &Message| m.is_open() || m.id == about;
+    messages.retain(|m| {
+        // One that was open for a year is not old as it ends.
+        let last = m.at_ms.max(m.done_at_ms.unwrap_or(0));
+        stays(m) || now_ms.saturating_sub(last) <= keep_for
+    });
     let mut count = messages.len();
     let mut bytes = 0;
     let mut sizes = Vec::with_capacity(count);
@@ -556,13 +600,11 @@ fn prune(messages: &mut Vec<Message>, now_ms: u64) -> io::Result<()> {
         bytes += size;
         sizes.push(size);
     }
-    // The last one is what this write is about.
-    let last = messages.last().map(|m| m.seq);
     let mut sizes = sizes.into_iter();
     messages.retain(|m| {
         let size = sizes.next().unwrap_or_default();
         let fits = count <= MAX_MESSAGES && bytes <= MAX_MESSAGES_BYTES;
-        if fits || m.is_open() || Some(m.seq) == last {
+        if fits || stays(m) {
             return true;
         }
         count -= 1;
@@ -601,12 +643,16 @@ impl Said {
         if text.is_empty() {
             return Err(refused("the text is empty"));
         }
-        if let Some(key) = &self.key
-            && (key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control))
-        {
-            return Err(refused(format!(
-                "a key is 1 to {MAX_KEY_BYTES} bytes on one line"
-            )));
+        match &self.key {
+            Some(key) => check_key(key)?,
+            None if self.kind.stays_open() => {
+                return Err(refused(format!(
+                    "a message of the kind '{}' needs a key: it stays open until it is ended by \
+                     its key",
+                    self.kind.as_str()
+                )));
+            }
+            None => {}
         }
         let because = self
             .because
@@ -620,6 +666,15 @@ impl Said {
             options,
             because,
         })
+    }
+}
+
+fn check_key(key: &str) -> io::Result<()> {
+    match key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
+        true => Err(refused(format!(
+            "a key is 1 to {MAX_KEY_BYTES} bytes on one line"
+        ))),
+        false => Ok(()),
     }
 }
 
@@ -701,8 +756,26 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-fn refused(why: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, why.into())
+/// Why a call was not even tried. It would not be the next time either.
+#[derive(Debug)]
+struct Refused(String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub fn refused(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, Refused(why.into()))
+}
+
+/// Whether `e` is about what was asked for, and not about the disk. The kind
+/// does not tell: a disk has errors of the same kinds.
+pub fn is_refusal(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|why| why.is::<Refused>())
 }
 
 fn not_newer(path: &Path, version: u32) -> io::Result<()> {
@@ -732,16 +805,48 @@ fn named(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// Makes `dir`, for the user alone. One that is there keeps its mode.
+/// Makes `dir`, for the user alone, and what it is in. One that is there keeps
+/// its mode.
 fn private_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = dir.parent().filter(|parent| *parent != Path::new(""));
+    if let Some(parent) = parent {
+        private_dir(parent)?;
+    }
     let mut make = DirBuilder::new();
-    make.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         make.mode(0o700);
     }
-    make.create(dir)
+    match make.create(dir) {
+        Ok(()) => sync_dir(parent.unwrap_or(Path::new("."))),
+        // Another bot was faster.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Has the disk keep the names in `dir` as they are now, where there is a way to
+/// ask for that: Windows has none, nor have some network file systems.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    match File::open(dir)?.sync_all() {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Err(e);
+        }
+        _ => {}
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -857,10 +962,9 @@ mod tests {
         store.done(&id, "mail", None, NOW + 4).expect("done");
         let open = store.messages(&id).expect("read");
         assert!(open.iter().all(|m| !m.is_open()), "the later one was meant");
-        assert_eq!(
-            store.done(&id, "other", None, NOW).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        let e = store.done(&id, "other", None, NOW).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(is_refusal(&e));
     }
 
     #[test]
@@ -912,13 +1016,16 @@ mod tests {
         let (_dir, store, id) = store();
         let options = |kind, options: &[&str]| Said {
             options: options.iter().map(|o| o.to_string()).collect(),
-            ..said(kind, None, "text")
+            ..said(kind, Some("k"), "text")
         };
         for bad in [
             tell(" \n\u{7}"),
             tell(&"a".repeat(MAX_TEXT_BYTES + 1)),
             said(MessageKind::Tell, Some(""), "text"),
             said(MessageKind::Tell, Some("a\nb"), "text"),
+            // Nothing could ever end one of these.
+            said(MessageKind::Ask, None, "text"),
+            said(MessageKind::Problem, None, "text"),
             options(MessageKind::Tell, &["yes"]),
             options(MessageKind::Ask, &["yes", ""]),
             options(MessageKind::Ask, &["yes", "yes "]),
@@ -926,8 +1033,9 @@ mod tests {
             options(MessageKind::Ask, &[&"长".repeat(MAX_OPTION_CHARS + 1)]),
         ] {
             let e = store.say(&id, bad.clone(), NOW).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(is_refusal(&e), "{bad:?}: {e}");
         }
+        assert!(is_refusal(&store.done(&id, "a\nb", None, NOW).unwrap_err()));
         for url in [
             "file:///etc/passwd",
             "javascript:x",
@@ -938,9 +1046,11 @@ mod tests {
                 url: Some(url.into()),
                 ..StateChange::default()
             };
-            assert!(store.state(&id, change, NOW).is_err(), "{url}");
+            let e = store.state(&id, change, NOW).unwrap_err();
+            assert!(is_refusal(&e), "{url}: {e}");
         }
-        assert!(store.bots().expect("listed").is_empty());
+        assert!(!store.remove(&id).expect("nothing to remove"));
+        assert!(!store.dir.exists(), "not even a place for bots was made");
     }
 
     #[test]
@@ -970,19 +1080,22 @@ mod tests {
         for n in 0..MAX_MESSAGES as u64 + 10 {
             let mut m = many[1].clone();
             m.seq += n + 1;
+            m.id = m.seq;
             m.text = n.to_string();
             many.push(m);
         }
-        prune(&mut many, later).expect("pruned");
+        let about = many[5].id;
+        prune(&mut many, about, later).expect("pruned");
         assert_eq!(many.len(), MAX_MESSAGES);
         assert_eq!(many[0].text, "Still there?");
+        assert_eq!(many[1].id, about, "the one that was just written");
         assert_eq!(many.last().expect("there").text, "509");
 
         for m in &mut many[1..] {
             m.text = "x".repeat(MAX_TEXT_BYTES);
         }
         let last = many.last().expect("there").seq;
-        prune(&mut many, later).expect("pruned");
+        prune(&mut many, last, later).expect("pruned");
         let bytes = serde_json::to_vec(&many).expect("written").len();
         assert!(bytes <= MAX_MESSAGES_BYTES + 2, "{bytes}");
         assert!(many.len() > 100, "{} are left", many.len());
@@ -1042,6 +1155,44 @@ mod tests {
         let e = store.say(&id, tell("two"), NOW).map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(e.to_string().contains(MESSAGES_FILE), "{e}");
+
+        // Of these, a reader shows what it can.
+        for damaged in [
+            r#"{"version": 1, "last_seq": 2, "messages": [
+                {"id": 1, "seq": 1, "at_ms": 1, "kind": "tell", "text": "hello"},
+                {"id": 2, "seq": 2, "at_ms": 1, "kind": "ask", "text": 7}]}"#,
+            r#"{"version": 1, "last_seq": 2}"#,
+        ] {
+            std::fs::write(&path, damaged).expect("written");
+            store.messages(&id).expect("read");
+            let e = store.say(&id, tell("two"), NOW).map(drop).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert!(!is_refusal(&e), "it can be mended");
+            let now = std::fs::read_to_string(&path).expect("read");
+            assert_eq!(now, damaged);
+        }
+    }
+
+    #[test]
+    fn one_that_was_open_for_long_is_kept_as_it_ends() {
+        let (_dir, store, id) = store();
+        let down = said(MessageKind::Problem, Some("mail"), "No mail");
+        let (first, _) = store.say(&id, down, NOW).expect("filed");
+        let later = NOW + 2 * KEEP_FOR.as_millis() as u64;
+        let end = Some("It is back".to_string());
+        store.done(&id, "mail", end, later).expect("done");
+        store.say(&id, tell("fine"), later + DAY).expect("filed");
+        let kept = store.messages(&id).expect("read");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].outcome.as_deref(), Some("It is back"));
+
+        let much_later = later + 2 * KEEP_FOR.as_millis() as u64;
+        store.say(&id, tell("x"), much_later).expect("filed");
+        assert_eq!(store.messages(&id).expect("read").len(), 1);
+
+        // The clock goes back to before the ones that are gone.
+        let (last, _) = store.say(&id, tell("y"), NOW).expect("filed");
+        assert!(last.seq > much_later && last.id > first.id);
     }
 
     #[test]
@@ -1060,8 +1211,12 @@ mod tests {
             }
         });
         let messages = Store::new(dir.path()).messages(&id).expect("read");
-        assert_eq!(messages.len(), 40);
         assert!(messages.is_sorted_by(|a, b| a.seq < b.seq));
+        let mut texts: Vec<String> = messages.into_iter().map(|m| m.text).collect();
+        texts.sort();
+        let mut all: Vec<String> = (0..40).map(|i| format!("{}/{}", i / 10, i % 10)).collect();
+        all.sort();
+        assert_eq!(texts, all);
     }
 
     #[cfg(unix)]

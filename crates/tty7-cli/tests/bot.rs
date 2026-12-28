@@ -173,10 +173,13 @@ fn the_exit_code_tells_whether_to_try_again() {
         &["bot", "report", "invoice"],
         &["bot", "report", "invoice", "--text", " "],
         &["bot", "report", "invoice", "--text", "x", "--option", "y"],
+        // Nothing could ever end it.
+        &["bot", "report", "invoice", "--text", "x", "--kind", "ask"],
         &["bot", "report", "invoice", "--text", "x", "--stdin-json"],
         &["bot", "state", "invoice", "--url", "file:///etc"],
         &["bot", "state", "invoice", "--stale-after", "5"],
         &["bot", "done", "invoice", "--key", "k"],
+        &["bot", "done", "invoice", "--key", ""],
         &["bot", "show", "invoice"],
         &["bot", "rm", "invoice"],
     ] {
@@ -184,13 +187,17 @@ fn the_exit_code_tells_whether_to_try_again() {
         assert_eq!(code, Some(2), "{args:?}: {why}");
         assert!(!why.is_empty(), "{args:?}");
     }
-    let misspelled = home.run_with(
-        &["bot", "report", "invoice", "--stdin-json"],
+    for stdin in [
         r#"{"text":"x","option":["y"]}"#,
-    );
-    assert_eq!(exit(misspelled).0, Some(2));
+        r#"["x"]"#,
+        r#"{"text":"x"} {"text":"y"}"#,
+        "",
+    ] {
+        let out = home.run_with(&["bot", "report", "invoice", "--stdin-json"], stdin);
+        assert_eq!(exit(out).0, Some(2), "{stdin}");
+    }
     let bots = home.0.path().join("bots");
-    assert!(!bots.join("invoice").exists(), "nothing was made of them");
+    assert!(!bots.exists(), "nothing was made of them");
 
     let ok = home.run(&["bot", "report", "invoice", "--text", "x"]);
     assert_eq!(exit(ok).0, Some(0));
@@ -210,7 +217,7 @@ fn damage(path: &Path) {
 fn another_machine_is_refused() {
     let home = Home::new();
     let out = home.run(&["-m", "devbox", "bot", "report", "invoice", "--text", "x"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert!(said(&out).contains("devbox"), "{}", said(&out));
     assert!(!home.0.path().join("bots").exists());
 }

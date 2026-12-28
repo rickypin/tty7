@@ -161,8 +161,8 @@ pub enum Command {
                       shown in the sidebar of every tty7 window that is on this machine. No \
                       server has to be running. A bot needs three of these: `report` to say \
                       something, `done` when a question or a problem is over, and `state` to \
-                      say that it is alive. It exits 0 once it is on disk, 1 if that failed, \
-                      and 2 if the call would fail again as it is."
+                      say that it is alive. It exits 0 once it is on disk, 1 if that is not \
+                      certain, and 2 if the call would fail again as it is."
     )]
     Bot(BotCmd),
 
@@ -225,8 +225,8 @@ pub enum BotCmd {
 pub struct BotReportArgs {
     #[arg(
         value_name = "BOT",
-        help = "Its id: lowercase letters, digits, '-' and '_'. The first call with a new \
-                one makes the bot"
+        help = "Its id: lowercase letters, digits, '-' and '_', the first a letter or a \
+                digit. The first call with a new one makes the bot"
     )]
     pub bot: BotId,
 
@@ -252,7 +252,8 @@ pub struct BotReportArgs {
         value_name = "KEY",
         allow_hyphen_values = true,
         help = "The bot's own name for this message. While one with this key is there and not \
-                done, it is replaced; the same words again change nothing"
+                done, it is replaced; the same words again change nothing. A question or a \
+                problem needs one, to be ended by"
     )]
     pub key: Option<String>,
 

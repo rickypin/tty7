@@ -21,8 +21,10 @@ tty7 bot done bills --key ask:7 --outcome "Stopped, as you said"
 tty7 bot state bills --name "Bills" --next "Another look on the 30th" --stale-after 26h
 ```
 
-`bills` is the id of the bot: up to 48 lowercase letters, digits, `-` and `_`. The
-first call with a new id makes the bot, so there is nothing to register.
+`bills` is the id of the bot: up to 48 lowercase letters, digits, `-` and `_`,
+starting with a letter or a digit. What Windows calls its devices, such as `con`
+and `com1`, cannot be one. The first call with a new id makes the bot, so
+there is nothing to register.
 
 What a bot says is kept in files under the
 [config directory](/reference/configuration) of the machine it runs on. **No
@@ -54,12 +56,14 @@ whether it got through, and with a key it can simply call again:
 
 - The same key and the same words change nothing.
 - The same key and other words, or another kind, replace the message. You get to
-  see it as unread again.
+  see it as unread again. An `ask` that is replaced with a `tell` is no longer
+  open.
 - Once the message is `done`, its key is free. The next report with it is a new
   message, so `mail-down` can be the key each time the mail is down.
 
 A message of the kind `tell` or `reply` is never done by itself, so use a new
 key for each new thing to say. Without a key, each call is a message of its own.
+An `ask` or a `problem` is refused without one, since nothing could end it.
 
 ### Done
 
@@ -73,7 +77,7 @@ A bot can have 50 open at most. The next report of these kinds is refused.
 ## Being alive
 
 A quiet bot and a dead one look the same. `tty7 bot state` without any option
-says that the bot is alive, and so does every other call. With `--stale-after`,
+says that the bot is alive, and so does each `report` and `done`. With `--stale-after`,
 tty7 calls it lost once it has not been heard of for that long: `90m`, `26h`,
 `2d`, at least a minute. Without, never. Choose something longer than the bot
 sleeps.
@@ -85,9 +89,9 @@ them stays until it is given anew, and `""` takes it away.
 ## From a program
 
 - **Say where.** `TTY7_CONFIG_DIR` names the config directory, and without it the
-  command uses the one of the user it runs as. A bot that runs as you needs
-  neither. A service manager may leave out `HOME`, though, and then the command
-  fails.
+  command uses the one of the user it runs as. For a bot that runs as you, that is
+  the right one. It is found by `HOME`, though (`APPDATA` on Windows), and a
+  service manager may leave that out: then set either of the two.
 - **Other users of the machine can see a command line.** `--stdin-json` reads the
   same from stdin, as one JSON object: `text`, `kind`, `key`, `options` and
   `because` for `report`, `key` and `outcome` for `done`, and `next`, `name`,
@@ -97,7 +101,7 @@ them stays until it is given anew, and `""` takes it away.
 | Code | Meaning |
 |---|---|
 | `0` | It is on disk. |
-| `1` | It is not: the disk is full, a file cannot be read, a newer tty7 has written it. It can work later. |
+| `1` | It may not be: the disk is full, a file cannot be read, a newer tty7 has written it. Make the same call again later. With a key, that is safe even if it did get through. |
 | `2` | The call is wrong, and would be the next time as well: a text that is too long, an id that is none, a key that no message has. Nothing was changed. |
 
 With `--json`, a call that succeeded prints one object. That of `report` and
@@ -113,7 +117,7 @@ printf '%s' '{"kind":"problem","key":"mail-down","text":"No mail for 45 minutes.
 ## What is kept, and for whom
 
 Messages are kept for 180 days, the last 500 of them and up to 1 MiB. One that
-is open stays, however old it is. `tty7 bot ls` and `tty7 bot show` print them,
+is open stays, however old it is, and the 180 days begin once it is done. `tty7 bot ls` and `tty7 bot show` print them,
 and `tty7 bot rm` deletes a bot with all that it said. The program itself goes on
 running, and its next call makes the bot anew.
 
