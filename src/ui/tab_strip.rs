@@ -2255,6 +2255,8 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let active = self.active;
+        // As in the sidebar: no tab is on screen then.
+        let on_bot_page = self.on_bot_page();
         let show_badges = self.mod_hint_badges;
         // On macOS an open detail panel draws its own chrome in the title bar,
         // so the strip stops at the panel's edge rather than running the width
@@ -2357,7 +2359,7 @@ impl Tty7App {
             }
             let dragged = preview.as_ref().is_some_and(|p| p.from == i);
             let tab = &self.tabs[i];
-            let is_active = i == active;
+            let is_active = i == active && !on_bot_page;
             let label = self.tab_label(tab, i, Some(window), cx);
             let full_title = self.tab_title_tooltip(tab, i, Some(window), cx);
             let ssh_dot = self.tab_ssh_dot(tab, cx);

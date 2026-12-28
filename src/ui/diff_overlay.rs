@@ -153,9 +153,10 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let active = self.active;
-        let was_front = self.tabs.get(active).is_some_and(|t| {
-            t.overlay_top == crate::ui::app::OverlayTop::Diff || !self.code_panel_visible()
-        });
+        let was_front = !self.leave_bot_page(window, cx)
+            && self.tabs.get(active).is_some_and(|t| {
+                t.overlay_top == crate::ui::app::OverlayTop::Diff || !self.code_panel_visible()
+            });
         if let Some(tab) = self.tabs.get_mut(active) {
             tab.overlay_top = crate::ui::app::OverlayTop::Diff;
         }

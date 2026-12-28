@@ -2022,6 +2022,8 @@ impl Tty7App {
         if refuses_name(dir, window, cx) {
             return;
         }
+        // Not where nobody sees it run.
+        self.leave_bot_page(window, cx);
         let program = leaf.read(cx).shell_spec().map(|spec| spec.program);
         leaf.read(cx)
             .run_command_line(&format!("cd {}", shell_quote_for(dir, program.as_deref())));
@@ -2039,6 +2041,7 @@ impl Tty7App {
         if refuses_name(path, window, cx) {
             return;
         }
+        self.leave_bot_page(window, cx);
         leaf.update(cx, |view, cx| {
             let program = view.shell_spec().map(|spec| spec.program);
             view.paste(shell_quote_for(path, program.as_deref()), cx);
@@ -2074,6 +2077,7 @@ impl Tty7App {
         if refuses_name(&rel, window, cx) {
             return;
         }
+        self.leave_bot_page(window, cx);
         target.update(cx, |view, cx| {
             view.paste(format!("@{}{suffix} ", rel.display()), cx);
         });

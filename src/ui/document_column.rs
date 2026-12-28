@@ -390,7 +390,13 @@ impl Tty7App {
     /// painted and the front one wins on paint order. A column has one child,
     /// so the ordering has to become a choice: the surface on top, unless it is
     /// closed, in which case there is no front and the survivor is it.
+    ///
+    /// Both are of the tab, so neither is on screen while the page of a bot is in
+    /// the place of that.
     pub(crate) fn document_front(&self) -> Option<OverlayTop> {
+        if self.on_bot_page() {
+            return None;
+        }
         let tab = self.tabs.get(self.active)?;
         let code = tab.code.as_ref().is_some_and(|c| c.visible);
         let diff = tab.diff_overlay.is_some();

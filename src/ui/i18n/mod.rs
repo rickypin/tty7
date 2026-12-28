@@ -2101,6 +2101,26 @@ l10n_keys! {
     AgentSessionInputRemote,
     AgentSessionInputOffline,
     AgentSessionInputInactive,
+    // ---- Standing bots ----
+    BotsHeading,
+    BotUnreadable,
+    BotLost,
+    BotHeard,
+    BotAsks,
+    BotOnline,
+    BotOutOfTouch,
+    BotOpenUrl,
+    BotUrlElsewhere,
+    BotNothingYet,
+    BotGone,
+    BotBecause,
+    BotDone,
+    BotAsksLabel,
+    BotProblemLabel,
+    BotSuggests,
+    BotAndMore,
+    BotDay,
+    BotDayOfYear,
 }
 
 /// The source control strings that are translated but not yet displayed.

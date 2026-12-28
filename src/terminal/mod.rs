@@ -41,6 +41,8 @@ pub(crate) use local_pane::{LocalPane, PaneKey, pane_session_over};
 pub(crate) use remote::attach_refusal_for_test;
 pub(crate) use remote::notify_desktop;
 pub(crate) use remote::notify_desktop_for_agent_session;
+#[cfg(not(test))]
+pub(crate) use remote::notify_desktop_for_bot;
 #[cfg(target_os = "windows")]
 pub(crate) use remote::toast_activated;
 pub use remote::{PaneRoute, PaneWorkspace, RemoteTerminal, attach_refused, attach_unanswered};
