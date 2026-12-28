@@ -5,6 +5,7 @@ pub mod agent_input;
 pub mod agent_session;
 pub mod agent_session_history;
 pub mod agent_stream;
+pub mod bots;
 pub mod build_info;
 pub mod cli_agent;
 pub mod clipboard;

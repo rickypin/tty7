@@ -207,6 +207,15 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Pane(PaneCmd::Close { targets, orphans })) => {
             pane_close(&targets, orphans, ctx, backend)
         }
+        Some(Command::Bot(cmd)) => {
+            if let Some(machine) = machine.as_deref() {
+                bail!(
+                    "`tty7 bot` works on this machine's bots only — with -m {machine} it would \
+                     have written here, not there"
+                );
+            }
+            crate::bot::bot(cmd)
+        }
         Some(Command::Worktree(cmd)) => {
             if let Some(machine) = machine.as_deref() {
                 bail!(
