@@ -14,7 +14,6 @@ use std::sync::Mutex;
 use crate::core::agent_session::AgentSessionId;
 use crate::core::cli_agent::AgentStatus;
 use crate::core::config::{Config, NotifyMode};
-use crate::ui::bots::BotRef;
 use crate::ui::i18n::{L10nKey, t};
 use gpui::App;
 
@@ -80,17 +79,8 @@ pub(crate) fn send_or_queue(action: TrayAction) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     ShowWindow,
-    RevealPane {
-        leaf_id: u64,
-    },
-    OpenAgentSession {
-        id: AgentSessionId,
-    },
-    /// Asked for by a click on a notification, which Linux does not tell of.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    OpenBot {
-        bot: BotRef,
-    },
+    RevealPane { leaf_id: u64 },
+    OpenAgentSession { id: AgentSessionId },
     SetNotifyMode(NotifyMode),
     OpenSettings,
     CheckForUpdates,
@@ -823,16 +813,6 @@ fn dispatch(action: TrayAction, cx: &mut App) {
                     .is_some_and(|app| app.read(cx).owns_agent_session(id, cx))
             })
             .map(|(workspace, _)| workspace),
-        TrayAction::OpenBot { bot } => {
-            let host = crate::ui::bots::board(cx).and_then(|board| board.read(cx).host_of(bot));
-            WindowRegistry::open_windows(cx)
-                .into_iter()
-                .find(|(_, weak)| {
-                    weak.upgrade()
-                        .is_some_and(|app| Some(app.read(cx).spawn_host(cx)) == host)
-                })
-                .map(|(workspace, _)| workspace)
-        }
         _ => None,
     }
     .or_else(|| WindowRegistry::most_recent(cx));

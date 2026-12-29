@@ -6,6 +6,18 @@ core library (`tty7-core`), the session daemon (`tty7-server`), the CLI
 (`tty7-cli`), and the gateway and mobile crates (`tty7-gateway`,
 `tty7-mobile-client`, `tty7-mobile-proto`).
 
+## What belongs in tty7
+
+tty7 looks after the shells and panes in it, what runs in them, and the code
+that is worked on there. One question settles most cases: if there were no
+tty7, would this still have to be looked after? If so, it belongs elsewhere.
+
+A program that runs by itself, such as a standing bot, is a project of its
+own. What it says and asks, what it needs approved, whether it is alive, and
+reaching the user about any of that are not for tty7 to keep or to show. It
+can come with a command that is run in a pane. To tty7 that is a program like
+any other: nothing here is to know of a certain bot, or of bots at all.
+
 ## Where changes go
 
 - `main` is the trunk. Work on a branch and open pull requests against `main`

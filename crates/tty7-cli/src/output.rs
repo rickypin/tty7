@@ -344,7 +344,7 @@ pub fn agents_table(states: &[PaneAgentState]) -> String {
 
 /// How long an agent has held its status, in its largest whole unit: `45s`,
 /// `3m`, `2h`, `4d`. A server too old to say prints `-` instead.
-pub fn status_age(secs: u64) -> String {
+fn status_age(secs: u64) -> String {
     match secs {
         s if s < 60 => format!("{s}s"),
         s if s < 3_600 => format!("{}m", s / 60),

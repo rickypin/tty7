@@ -2803,51 +2803,6 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::AgentSessionInputOffline => "オフラインの間は入力できません。",
         L10nKey::AgentSessionInputInactive => "入力できるのはアクティブなセッションのみです。",
-        L10nKey::BotsHeading => "常駐",
-        L10nKey::BotUnreadable => "ファイルを読み取れません",
-        L10nKey::BotLost => "応答なし、最後の連絡は {time}",
-        L10nKey::BotHeard => "最後の連絡は {time}",
-        L10nKey::BotAsks => "質問: {text}",
-        L10nKey::BotOnline => "稼働中",
-        L10nKey::BotOutOfTouch => {
-            "このボットのマシンに接続していないため、最新ではない可能性があります"
-        }
-        L10nKey::BotOpenUrl => "ページを開く",
-        L10nKey::BotUrlElsewhere => "ページはそのマシン上でのみ開けます: {url}",
-        L10nKey::BotNothingYet => "まだ何も届いていません",
-        L10nKey::BotGone => "このボットはもうありません",
-        L10nKey::BotBecause => "理由",
-        L10nKey::BotDone => "完了",
-        L10nKey::BotAsksLabel => "質問",
-        L10nKey::BotProblemLabel => "問題",
-        L10nKey::BotSuggests => "回答の候補: {options}",
-        L10nKey::BotAdvice => "ボットの見解",
-        L10nKey::BotAnswerOwn => "自分で書く",
-        L10nKey::BotAnswering => "返信先: {text}",
-        L10nKey::BotAnsweringLate => {
-            "この質問は変わったか、もう終わっています。書いたものはまだ送っていません"
-        }
-        L10nKey::BotWaits => "まだ受け取っていません",
-        L10nKey::BotUnderWay => "送信中",
-        L10nKey::BotNotSent => "送信できませんでした: {error}",
-        L10nKey::BotSendAgain => "再試行",
-        L10nKey::BotDropUnsent => "破棄",
-        L10nKey::BotCannotSend => "今は送信できません",
-        L10nKey::BotSayTo => "{name} に話しかける",
-        L10nKey::BotSend => "送信",
-        L10nKey::BotDoesNotListen => "ここでは返事を受け取りません。ボット側で答えてください",
-        L10nKey::BotRules => "ルール {count}",
-        L10nKey::BotRuleQuote => "あなたの言葉: 「{quote}」",
-        L10nKey::BotForget => "取り消す",
-        L10nKey::BotPause => "一時停止",
-        L10nKey::BotResume => "再開",
-        L10nKey::BotPaused => "一時停止中",
-        L10nKey::BotToldPause => "一時停止するよう伝えました",
-        L10nKey::BotToldResume => "再開するよう伝えました",
-        L10nKey::BotToldForget => "ルールを取り消しました: {rule}",
-        L10nKey::BotAndMore => "ほか {count} 件",
-        L10nKey::BotDay => "{month}月{day}日",
-        L10nKey::BotDayOfYear => "{year}年{month}月{day}日",
         L10nKey::CmdCopyRaw => "そのままコピー",
         L10nKey::SettingsSearchCopyJoinWrappedKeywords => {
             "クリップボード コピー 折り返し 行 結合 clipboard copy wrap unwrap join lines claude raw"

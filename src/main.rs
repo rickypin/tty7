@@ -842,7 +842,6 @@ fn main() {
         crate::ui::theme::refresh_system_appearance(cx);
         crate::core::session::WorkspaceStore::init(cx);
         crate::ui::windows::WindowRegistry::init(cx);
-        crate::ui::bots::init(cx);
         crate::ui::presets::load_registry(cx);
         crate::ui::theme::apply_cursor_hide_mode(cx);
         spawn_config_watcher(cx);

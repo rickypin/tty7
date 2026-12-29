@@ -560,25 +560,6 @@ pub struct ServerStatus {
     pub socket: String,
 }
 
-impl ServerStatus {
-    /// The config directory that the server goes by, on its own machine and
-    /// spelled its way, as [`Self::socket`] tells it. `None` where that has
-    /// another name than in the config directory, which is so where the path in
-    /// there would be too long for a socket.
-    ///
-    /// One that was told by `TTY7_CONTROL_SOCK` to listen in another directory,
-    /// under the usual name, cannot be told from one that has its config there.
-    /// So this is good for looking for something that is there or is not, and
-    /// not for making anything.
-    pub fn config_dir(&self) -> Option<&str> {
-        ["control.sock", "control.port"].iter().find_map(|file| {
-            let dir = self.socket.strip_suffix(file)?;
-            let dir = dir.strip_suffix(['/', '\\'])?;
-            (!dir.is_empty()).then_some(dir)
-        })
-    }
-}
-
 impl std::fmt::Debug for ControlRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Raw input text must never appear in debug output or logs. Every
@@ -2066,41 +2047,6 @@ mod tests {
     use crate::daemon::protocol::MAX_FRAME;
     use std::io::Cursor;
     use std::path::PathBuf;
-
-    #[test]
-    fn a_server_tells_its_config_directory_by_where_it_listens() {
-        let of = |socket: &str| {
-            let status = ServerStatus {
-                pid: 1,
-                uptime_secs: 0,
-                panes: 0,
-                control_version: CONTROL_VERSION,
-                protocol_version: 1,
-                build: String::new(),
-                socket: socket.into(),
-            };
-            status.config_dir().map(str::to_string)
-        };
-        assert_eq!(
-            of("/home/me/.config/tty7/control.sock").as_deref(),
-            Some("/home/me/.config/tty7")
-        );
-        // A Windows server answers an app that is on Unix, too.
-        assert_eq!(
-            of(r"C:\Users\me\AppData\Roaming\tty7\control.port").as_deref(),
-            Some(r"C:\Users\me\AppData\Roaming\tty7")
-        );
-        for elsewhere in [
-            // What stands in for a path that is too long for a socket.
-            "/run/user/1000/tty7-00ab00ab00ab00ab-control.sock",
-            "/tmp/mine.sock",
-            "/control.sock",
-            "control.sock",
-            "",
-        ] {
-            assert_eq!(of(elsewhere), None, "{elsewhere}");
-        }
-    }
 
     /// A link that is up will do as it is, and one that has to be made is
     /// checked. A spec from a profile does not have the word for that, so it

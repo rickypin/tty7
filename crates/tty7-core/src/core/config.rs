@@ -1596,21 +1596,13 @@ fn quarantine_path(path: &std::path::Path) -> PathBuf {
 /// Replaces the file at `path` in one step. A new file gets the mode the umask
 /// gives it; one that was there keeps its own.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_mode(path, bytes, false, false)
+    write_atomic_mode(path, bytes, false)
 }
 
 /// [`write_atomic`] for what only the user may read: 0600, whatever the file
 /// had before.
 pub fn write_atomic_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_mode(path, bytes, true, false)
-}
-
-/// [`write_atomic_private`] for what somebody is told is on disk: the disk not
-/// taking it is an error, and the file is then the one from before. Some disks
-/// tell of being full only as the file is synced. For the others it is not,
-/// since some have no way to sync a file and still keep it.
-pub fn write_atomic_durable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_mode(path, bytes, true, true)
+    write_atomic_mode(path, bytes, true)
 }
 
 /// Counts the temp files of [`write_atomic_mode`], so that no two of its writes
@@ -1636,12 +1628,7 @@ fn temp_file_for(path: &std::path::Path, n: u64) -> PathBuf {
     dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()))
 }
 
-fn write_atomic_mode(
-    path: &std::path::Path,
-    bytes: &[u8],
-    private: bool,
-    durable: bool,
-) -> std::io::Result<()> {
+fn write_atomic_mode(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     // Renaming over a symlink replaces the link itself, so a config.json
     // symlinked into a dotfiles repo would silently turn into a plain file and
@@ -1676,10 +1663,7 @@ fn write_atomic_mode(
         if let Some(md) = &replaced {
             take_access(&f, md);
         }
-        let synced = f.sync_all();
-        if durable {
-            synced?;
-        }
+        let _ = f.sync_all();
         drop(f);
         put_in_place(&tmp, path, asked)
     })();
@@ -2724,7 +2708,7 @@ mod tests {
                 std::fs::write(&tmp, b"left").unwrap();
                 set_mode(&tmp, left);
             }
-            write_atomic_mode(&target, b"new", private, false).unwrap();
+            write_atomic_mode(&target, b"new", private).unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
             assert_eq!(mode(&target), 0o600, "left with {left:o}");
         }
