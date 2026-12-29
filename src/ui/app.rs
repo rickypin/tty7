@@ -30,7 +30,6 @@ use crate::ui::agent_session_data::{
     AGENT_SESSION_LOG_DEBOUNCE, AGENT_SESSION_LOG_LIMIT, AgentSessionLogAvailability,
     AgentSessionLogRequest,
 };
-use crate::ui::bots::BotRef;
 use crate::ui::forwards::{ForwardFields, ForwardRequests, Wanted};
 use crate::ui::host_registry::HostId;
 use crate::ui::i18n::{L10nKey, set_locale, t, t_fmt, t_plural};
@@ -1035,8 +1034,6 @@ pub(crate) enum MainSelection {
     #[default]
     Tab,
     AgentSession(AgentSessionId),
-    /// The page of a standing bot, which is no tab either.
-    Bot(BotRef),
 }
 
 pub struct Tty7App {
@@ -1179,7 +1176,6 @@ pub struct Tty7App {
     pub(crate) agent_session_scroll: gpui::ScrollHandle,
     /// What the reader opened on that page, and whether it follows the end.
     pub(crate) agent_session_detail_ui: crate::ui::agent_session_timeline::AgentSessionDetailUi,
-    pub(crate) bot_page: crate::ui::bot_page::BotPage,
     /// The tab whose sidebar row is brought into view the next time it is
     /// drawn. Read by the row, not by `activate`: a new tab has no row yet,
     /// and the list's children are groups, so a tab index is no child index.
@@ -1777,13 +1773,6 @@ impl Tty7App {
                 this.right_panel_refresh_changes(cx);
                 cx.notify();
             });
-        if let Some(board) = crate::ui::bots::board(cx) {
-            cx.observe(&board, |this, _, cx| {
-                this.sync_bot_page(cx);
-                cx.notify();
-            })
-            .detach();
-        }
         cx.default_global::<crate::terminal::pane_liveness::PaneLivenessCache>();
         let pane_liveness_watch = cx
             .observe_global::<crate::terminal::pane_liveness::PaneLivenessCache>(|_this, cx| {
@@ -1803,10 +1792,6 @@ impl Tty7App {
             if window.is_window_active() {
                 WorkspaceStore::focus(cx, this.workspace);
                 this.refresh_git_status_all(cx);
-                // What the page of a bot shows is read by that.
-                if this.on_bot_page() {
-                    cx.notify();
-                }
             }
         });
         let this = cx.weak_entity();
@@ -1998,7 +1983,6 @@ impl Tty7App {
             sidebar_scroll: gpui::ScrollHandle::new(),
             agent_session_scroll: gpui::ScrollHandle::new(),
             agent_session_detail_ui: Default::default(),
-            bot_page: crate::ui::bot_page::BotPage::new(window, cx),
             sidebar_reveal: Rc::new(Cell::new(None)),
             reorder: Rc::new(RefCell::new(None)),
             pane_hover: Rc::new(Cell::new(None)),
@@ -2290,7 +2274,7 @@ impl Tty7App {
     /// On X11 gpui does not say that a key is held, so there a held one goes on
     /// to close the window.
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_close_active_if_focused(window, cx) || self.leave_bot_page(window, cx) {
+        if self.editor_close_active_if_focused(window, cx) {
             return;
         }
         if !self.tabs.is_empty() {
@@ -2513,10 +2497,7 @@ impl Tty7App {
         self.tabs = tabs;
         self.active = active;
         self.put_back_ssh_tabs(kept);
-        self.main_selection = match rebuilds {
-            true => self.selection_without_sessions(),
-            false => MainSelection::Tab,
-        };
+        self.main_selection = MainSelection::Tab;
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
         self.prime_agent_session_attention(cx);
@@ -2534,10 +2515,6 @@ impl Tty7App {
         cx.notify();
     }
 
-    pub(crate) fn window_active(&self) -> bool {
-        self.window_active.get()
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn main_selection(&self) -> MainSelection {
         self.main_selection
@@ -2546,8 +2523,8 @@ impl Tty7App {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn selected_agent_session(&self) -> Option<AgentSessionId> {
         match self.main_selection {
+            MainSelection::Tab => None,
             MainSelection::AgentSession(id) => Some(id),
-            MainSelection::Tab | MainSelection::Bot(_) => None,
         }
     }
 
@@ -2757,20 +2734,10 @@ impl Tty7App {
         }
     }
 
-    /// The selection once there is no virtual session to select. The page of a
-    /// bot stays: it is of the machine, and what becomes of a workspace there,
-    /// or of the connection to it, is nothing to somebody who reads it.
-    fn selection_without_sessions(&self) -> MainSelection {
-        match self.main_selection {
-            MainSelection::AgentSession(_) => MainSelection::Tab,
-            other => other,
-        }
-    }
-
     /// Drop all virtual-session selection and cached log state, used on a
     /// workspace switch, preemption, reconnect or tree resync.
     pub(crate) fn reset_agent_session_state(&mut self, cx: &mut Context<Self>) {
-        let changed = self.main_selection != self.selection_without_sessions()
+        let changed = self.main_selection != MainSelection::Tab
             || self.agent_session_logs.selected().is_some()
             || self.agent_session_logs.cache_len() > 0
             || self.agent_session_logs.has_pending()
@@ -2778,7 +2745,7 @@ impl Tty7App {
         if changed {
             self.agent_session_input_clear_pending = true;
         }
-        self.main_selection = self.selection_without_sessions();
+        self.main_selection = MainSelection::Tab;
         self.reset_agent_session_view();
         self.agent_session_logs.reset();
         self.agent_session_attention.clear();
@@ -3403,10 +3370,6 @@ impl Tty7App {
             }
             TrayAction::OpenAgentSession { id } => {
                 let _ = self.select_agent_session(id, cx);
-                surface_window(window, cx);
-            }
-            TrayAction::OpenBot { bot } => {
-                self.select_bot(bot, window, cx);
                 surface_window(window, cx);
             }
             TrayAction::SetNotifyMode(mode) => self.set_notify_mode(mode, cx),
@@ -5099,10 +5062,6 @@ impl Tty7App {
             self.focus_ssh_sheet(window, cx);
             return;
         }
-        if self.on_bot_page() {
-            self.focus_bot_page(window, cx);
-            return;
-        }
         let Some(tab) = self.tabs.get(self.active) else {
             window.focus(&self.home_focus, cx);
             return;
@@ -5117,11 +5076,6 @@ impl Tty7App {
         }
     }
 
-    /// The settings are drawn over all of this window, and not in one of their own.
-    pub(crate) fn settings_in_front(&self) -> bool {
-        self.settings.is_some() && self.settings_window.is_none()
-    }
-
     /// The pane the user is looking at and works in: of the tab on screen, the
     /// one that has the keyboard or had it last. `None` while something drawn
     /// over the tab has taken its place.
@@ -5130,7 +5084,7 @@ impl Tty7App {
             || self.switcher.is_some()
             || self.search.is_some()
             || self.worktree_prompt.is_some()
-            || self.settings_in_front()
+            || (self.settings.is_some() && self.settings_window.is_none())
             // An open file or diff that is not docked beside the panes.
             || (self.document_front().is_some() && self.document_dock_px(window, cx).is_none());
         let tab = self.tabs.get(self.active).filter(|_| !covered)?;
@@ -5214,11 +5168,7 @@ impl Tty7App {
         );
     }
 
-    pub(crate) fn focus_leaf(&mut self, leaf: &PaneSlot, window: &mut Window, cx: &mut App) {
-        // Nobody can see what they type into a pane behind the page of a bot.
-        if self.on_bot_page() {
-            self.clear_virtual_selection();
-        }
+    fn focus_leaf(&self, leaf: &PaneSlot, window: &mut Window, cx: &mut App) {
         let handle = leaf.focus_handle(cx);
         window.focus(&handle, cx);
     }
@@ -5998,9 +5948,6 @@ impl Tty7App {
     }
 
     fn cycle_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         self.step_out_of_ssh_sheet(window, cx);
         let leaves = match self.tabs.get(self.active) {
             Some(tab) => tab.pane.leaves(),
@@ -6025,9 +5972,6 @@ impl Tty7App {
     }
 
     fn focus_pane_dir(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         self.step_out_of_ssh_sheet(window, cx);
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -6051,9 +5995,6 @@ impl Tty7App {
     }
 
     fn resize_pane(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         let changed = self
             .tabs
             .get(self.active)
@@ -6065,9 +6006,6 @@ impl Tty7App {
     }
 
     fn swap_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         let (from, len) = match self.tabs.get(self.active) {
             Some(tab) => (tab.pane.focused_index(window, cx), tab.pane.leaves().len()),
             None => return,
@@ -6502,11 +6440,10 @@ impl Tty7App {
     /// around.
     fn declare_displayed_panes(&self, cx: &App) {
         // A selected virtual session replaces the tab body with a read-only
-        // detail page, and so does a bot; no terminal is on screen for that
-        // frame.
+        // detail page; no terminal is on screen for that frame.
         let active = match self.main_selection {
             MainSelection::Tab => Some(self.active),
-            MainSelection::AgentSession(_) | MainSelection::Bot(_) => None,
+            MainSelection::AgentSession(_) => None,
         };
         crate::terminal::view::declare_displayed(
             cx,
@@ -6822,9 +6759,6 @@ impl Tty7App {
     /// the pane the tab remembers, the one switching back to it would focus,
     /// and not whichever leaf the layout happens to list first.
     fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         if let Some(leaf) = self.maximized.take() {
             remember_leaf_in(&mut self.tabs, leaf.entity_id());
             self.focus_active(window, cx);
@@ -7426,9 +7360,6 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         let Some(source) = self
             .tabs
             .get(self.active)
@@ -8177,12 +8108,9 @@ impl Tty7App {
         cx.notify();
     }
 
-    /// The terminal that a command is for. None is while the page of a bot is in
-    /// front of all of them.
-    pub(crate) fn focused_leaf(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+    fn focused_leaf(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
         self.tabs
             .get(self.active)
-            .filter(|_| !self.on_bot_page())
             .and_then(|t| t.pane.focused_or_first(window, cx))
     }
 
@@ -8195,12 +8123,7 @@ impl Tty7App {
         });
     }
 
-    pub(crate) fn run_command(
-        &mut self,
-        kind: CommandKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_command(&mut self, kind: CommandKind, window: &mut Window, cx: &mut Context<Self>) {
         use CommandKind::*;
         self.bump_command_frecency(&kind, cx);
         match kind {
@@ -8213,8 +8136,6 @@ impl Tty7App {
             CloseWindow => self.close_window(window, cx),
             SplitRight => self.split(Axis::Horizontal, window, cx),
             SplitDown => self.split(Axis::Vertical, window, cx),
-            ClosePane | HibernateTab | CloseOtherTabs | CloseTabsToTheRight
-                if self.leave_bot_page(window, cx) => {}
             // No key behind a palette pick, so no repeat to wait out.
             ClosePane if self.tabs.is_empty() => self.close_window_keeping_workspace(window, cx),
             ClosePane => self.close_pane(window, cx),
@@ -8474,9 +8395,6 @@ impl Tty7App {
     }
 
     fn send_selection_to_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         let source = self
             .tabs
             .get(self.active)
@@ -8498,9 +8416,6 @@ impl Tty7App {
     }
 
     fn send_git_diff_to_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leave_bot_page(window, cx) {
-            return;
-        }
         let pane = self
             .tabs
             .get(self.active)
@@ -10954,7 +10869,6 @@ impl Render for Tty7App {
             .and_then(|leaf| self.render_ssh_status_strip(&leaf, cx));
         let body = match self.main_selection {
             MainSelection::AgentSession(id) => self.render_agent_session_detail(id, window, cx),
-            MainSelection::Bot(it) => self.render_bot_page(it, cx),
             MainSelection::Tab => match self.tabs.get(self.active) {
                 None => self.render_home(cx).into_any_element(),
                 Some(active_tab) => {
@@ -11086,8 +11000,6 @@ impl Render for Tty7App {
                 Vec::new(),
                 self.render_document_column(w, document_chrome, window, cx),
             ),
-            // They are of the tab, whose place the page of a bot has taken.
-            None if self.on_bot_page() => (Vec::new(), None),
             None => {
                 let diff_overlay = self.render_diff_overlay(
                     crate::ui::document_column::DocumentChrome::Fill,
@@ -11262,19 +11174,20 @@ impl Render for Tty7App {
             true => (ssh_prompt, None),
             false => (None, ssh_prompt),
         };
-        let settings_overlay = self.settings_in_front().then(|| {
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                // Opaque on purpose: the settings panel must never let the
-                // workspace translucency (window opacity / backdrop material)
-                // show through, even at window edges during a resize. The
-                // preset's gradient fill is preserved, just with alpha 1;
-                // `render_settings` repaints the theme image over it.
-                .bg(settings_bg)
-                .child(self.render_settings(window, cx))
-        });
+        let settings_overlay =
+            (self.settings.is_some() && self.settings_window.is_none()).then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    // Opaque on purpose: the settings panel must never let the
+                    // workspace translucency (window opacity / backdrop material)
+                    // show through, even at window edges during a resize. The
+                    // preset's gradient fill is preserved, just with alpha 1;
+                    // `render_settings` repaints the theme image over it.
+                    .bg(settings_bg)
+                    .child(self.render_settings(window, cx))
+            });
 
         let root =
             div()
@@ -11683,14 +11596,10 @@ impl Render for Tty7App {
                     this.new_worktree_tab(this.active, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| {
-                    if !this.leave_bot_page(window, cx) {
-                        this.close_other_tabs(this.active, window, cx)
-                    }
+                    this.close_other_tabs(this.active, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &CloseTabsToTheRight, window, cx| {
-                    if !this.leave_bot_page(window, cx) {
-                        this.close_tabs_right_of(this.active, window, cx)
-                    }
+                    this.close_tabs_right_of(this.active, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &CopyWorkingDirectory, window, cx| {
                     this.copy_active_cwd(window, cx)
@@ -11702,9 +11611,7 @@ impl Render for Tty7App {
                     this.mark_tab_unread(this.active, cx)
                 }))
                 .on_action(cx.listener(|this, _: &HibernateTab, window, cx| {
-                    if !this.leave_bot_page(window, cx) {
-                        this.hibernate_tab(this.active, window, cx)
-                    }
+                    this.hibernate_tab(this.active, window, cx)
                 }))
                 .on_action(cx.listener(|this, _: &ForkAgentSession, window, cx| {
                     this.fork_active_pane_session(ForkPlacement::NewTab, window, cx)

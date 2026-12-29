@@ -4,7 +4,6 @@ mod stdio;
 
 mod address;
 mod backend;
-mod bot;
 mod child;
 mod cli;
 mod commands;

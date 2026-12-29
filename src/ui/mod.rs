@@ -6,8 +6,6 @@ pub(crate) mod agent_session_input;
 pub(crate) mod agent_session_timeline;
 pub mod app;
 pub mod assets;
-pub(crate) mod bot_page;
-pub(crate) mod bots;
 pub mod code_editor;
 pub mod dialog;
 pub mod diff_list;

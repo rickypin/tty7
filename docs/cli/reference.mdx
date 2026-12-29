@@ -624,26 +624,6 @@ working inside the checkout; pass `--close-panes` to close them first, as
 is the ref with the last state, or `null` if a worktree without uncommitted
 changes went without one.
 
-## `bot` — standing bots
-
-Where a program that runs by itself leaves word for you, and hears what you tell it.
-All of it is files on this machine: no server is needed, and `-m` is refused. What a bot can rely on
-is in [Reporting from a bot](/cli/bots).
-
-| Command | Effect | JSON |
-|---|---|---|
-| `bot report BOT --text TEXT [--kind tell\|ask\|problem\|reply] [--key KEY] [--option TEXT]… [--fact LABEL=VALUE]… [--advice TEXT] [--because TEXT] [--ref REF]` | Say something. While a message with this key is there and not done, it is replaced | `{"bot","id","key","filed"}` |
-| `bot done BOT --key KEY [--outcome TEXT]` | End a question or a problem | `{"bot","id","key","filed"}` |
-| `bot state BOT [--next TEXT] [--name NAME] [--url URL] [--stale-after TIME] [--paused true\|false]` | Say that it is alive, and what it does next | `{"bot","name","url","next","stale_after_secs","seen_at_ms","listens","paused","rules"}` |
-| `bot inbox BOT [--follow]` | What you have said to the bot, until it is acknowledged. `--follow` goes on, and prints each as it comes | `{"bot","items":[{"id","at_ms","kind",…}]}`. With `--follow`, an item on each line |
-| `bot ack BOT ID…` | Acknowledge what `inbox` gave: it does not come again | `{"bot","acknowledged"}` |
-| `bot ls` | Every bot on this machine | `{"bots":[…]}`, each as from `state`, with `overdue` and `open`. One whose files cannot be read is `{"bot","error"}` |
-| `bot show BOT` | One bot, what it said and what it was told | as from `state`, with `overdue`, `messages`, and what you said: `taken` by the bot or `waiting` |
-| `bot rm BOT` | Forget a bot, with all that was said | `{"bot","removed"}` |
-
-`report`, `done` and `state` take `--stdin-json` instead of their options, and like
-`ack` print nothing without `--json`. A question or a problem needs a `--key`.
-
 ## `pane` — panes
 
 | Command | Effect | JSON |

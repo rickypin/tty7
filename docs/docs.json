@@ -95,7 +95,6 @@
               "cli/overview",
               "cli/reference",
               "cli/programs",
-              "cli/bots",
               "cli/agent-skill"
             ]
           }

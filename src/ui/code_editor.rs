@@ -1356,9 +1356,6 @@ impl Tty7App {
         let Some(tab_ix) = self.tab_index_of(tab).or(Some(self.active)) else {
             return;
         };
-        if front && tab_ix == self.active {
-            self.leave_bot_page(window, cx);
-        }
         let Some(t) = self.tabs.get_mut(tab_ix) else {
             return;
         };
@@ -1599,11 +1596,6 @@ impl Tty7App {
     }
 
     pub(crate) fn toggle_code_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code = Some(crate::ui::app::OverlayTop::Code);
-        if self.leave_bot_page(window, cx) && self.document_front() == code {
-            // It is on screen again by that.
-            return;
-        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -1656,15 +1648,6 @@ impl Tty7App {
     fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.active_buffer() {
             f.input.update(cx, |input, cx| input.focus(window, cx));
-        }
-    }
-
-    /// The keyboard goes to the panel: to its file, or to what it shows while it
-    /// has none.
-    pub(crate) fn focus_code_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_buffer() {
-            Some(_) => self.focus_editor(window, cx),
-            None => window.focus(&self.editor.empty_focus, cx),
         }
     }
 
@@ -2963,7 +2946,6 @@ impl Tty7App {
         {
             code.active = pos;
             code.visible = true;
-            self.leave_bot_page(window, cx);
         }
         cx.spawn_in(window, async move |app, cx| {
             let choice = answer.await;
